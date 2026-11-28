@@ -3,6 +3,9 @@ need_pkg abs-client
 ok in-path sh -c 'command -v abs-cli'
 contains runs "abs-cli" sh -c 'abs-cli --help'
 contains version "0.1.0" sh -c 'abs-cli --version'
+ok desktop-entry test -r /usr/share/applications/hildon/abs-client.desktop
+ok modules sh -c '/opt/python3/bin/python3 -c "import hildonlite; hildonlite.Scale, hildonlite.PannableArea, hildonlite.PickerButton, hildonlite.Dialog"'
+ok gui-syntax /opt/python3/bin/python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" /opt/abs-client/abs-hildon
 ok cmus sh -c 'command -v cmus-remote && command -v screen'
 # the unit tests of the logic and the protocol, here with the Python and the shell of the phone (fake server on localhost, fake cmus-remote script)
 contains unit-tests "OK" sh -c 'cd /opt/abs-client && /opt/python3/bin/python3 -m unittest discover -s tests 2>&1 | tail -3'

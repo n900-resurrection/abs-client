@@ -1,0 +1,678 @@
+#!/opt/python3/bin/python3
+"""abs-hildon: an Audiobookshelf client for the N900 (Python 3 + hildonlite). Browse and search the libraries of your server, tap a book to listen
+(the chapter is brought to the memory card, then cmus plays it; the position goes back to the server) or to download the whole book for later.
+Books on the card are in MyDocs/Audiobooks/<author>/<title>/ with the cover, where the file manager sees them."""
+import atexit, ctypes, faulthandler, gettext, os, shutil, sys, time
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+try:
+    import hildonlite as hl
+except ImportError:                       # in the repository: the copy of hildonlite next to this application
+    sys.path.insert(0, os.path.join(HERE, "..", "hildonlite"))
+    import hildonlite as hl
+from absclient import __version__, config
+from absclient.api import ApiError, Server, parse_server_url
+from absclient.cache import BookCache
+from absclient.guicore import Covers, Downloads, Listener, Task, chapter_index, hms, short_duration
+from absclient.player import Cmus, NullPlayer
+
+_ = gettext.gettext
+KEY_RETURN = 0xff0d
+R_PLAY = 1001
+BTN = 8                                    # HILDON_SIZE_THUMB_HEIGHT: the big touch buttons (hl.THUMB is 4 in hildonlite = the finger height)
+MARK_CARD, MARK_PLAY = "√ ", "► "          # on the card / listening now (the Nokia fonts have no check mark nor ▶; these two are in them)
+PAGE = 30
+ABOUT = _("Audiobooks %s\nA client for an Audiobookshelf server.\nListening brings the chapter to the memory card (%s) and plays it with cmus; the next chapter "
+          "is fetched while you listen. The position goes back to the server every minute and when you stop, so you go on where you left off on any device. "
+          "Download keeps the whole book on the card for listening without the network; the folder is visible in the file manager.")
+
+
+def short(text, n=70):
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def meta_of(it):
+    return (it.get("media") or {}).get("metadata") or {}
+
+
+def main():
+    try:                                   # errors and crashes go to a log (a program started from the menu has no terminal)
+        logdir = os.path.dirname(config.config_path())
+        os.makedirs(logdir, exist_ok=True)
+        log = open(os.path.join(logdir, "hildon.log"), "w", buffering=1)
+        sys.stderr = log
+        faulthandler.enable(log)
+    except OSError:
+        pass
+    if not hl.init():
+        sys.exit("no X display")
+    cfg = config.load()
+    st = {"srv": None, "cache": None, "downloads": None, "covers": None, "libs": [], "lib": None, "task": None, "items": [], "total": 0, "page": 0,
+          "query": "", "mode": "library", "progress": {}, "card": set(), "listener": None, "now_id": None, "seek_to": None, "setting": False, "login": None, "pw": None, "views": [], "cont": None}
+    ids_in_list = []
+
+    win = hl.Window(_("Audiobooks"))
+    root = hl.VBox(spacing=4)
+    bar = hl.HBox(spacing=4)
+    picker_box = hl.HBox()
+    entry = hl.Entry("")
+    go = hl.Button(_("Search"), size=hl.FINGER)
+    go.set_size_request(170, -1)
+    bar.add(picker_box)
+    bar.add(entry, expand=True)
+    bar.add(go)
+    root.add(bar)
+    srow = hl.HBox(spacing=4)
+    status = hl.Label("", xalign=0.0)
+    cancel = hl.Button(_("Stop downloads"), size=hl.FINGER)
+    cancel.set_size_request(250, -1)
+    srow.add(status, expand=True)
+    srow.add(cancel)
+    root.add(srow)
+    store = hl.ListStore(2, pixbuf_columns=(0,), image_size=(64, 64))          # the cover and the text of a book
+    lv = hl.ListView(store)
+    area = hl.PannableArea()
+    area.add(lv)
+    root.add(area, expand=True)
+    # a slim bar: it shows while a book is on; the player itself is a window of its own (big buttons)
+    now = hl.HBox(spacing=4)
+    now_label = hl.Label("", xalign=0.0)
+    b_open = hl.Button(_("Player"), size=hl.FINGER)
+    b_open.set_size_request(200, -1)
+    now.add(now_label, expand=True)
+    now.add(b_open)
+    root.add(now)
+    win.add(root)
+
+    # ---- the account ----
+    def server():
+        return st["srv"]
+
+    def connect_saved():
+        if cfg.get("server") and cfg.get("token"):
+            st["srv"] = Server(cfg["server"], cfg["token"])
+            st["cache"] = BookCache(st["srv"], os.environ.get("ABS_BOOKS") or cfg.get("audiobooks_dir"))
+            st["downloads"] = Downloads(st["srv"], st["cache"])
+            st["covers"] = Covers(st["srv"], size=96)
+            return True
+        return False
+
+    def login_dialog():
+        d = hl.Dialog(_("Sign in"), win)
+        box = hl.VBox(spacing=4)
+        e_url, e_user, e_pw = hl.Entry(cfg.get("server", "")), hl.Entry(cfg.get("user", "")), hl.Entry("")
+        hl._fn("gtk", "gtk_entry_set_visibility", None, ctypes.c_void_p, ctypes.c_int)(e_pw.ptr, 0)
+        for lab, e in ((_("Server (the address of the web page of Audiobookshelf)"), e_url), (_("User"), e_user), (_("Password"), e_pw)):
+            box.add(hl.Label(lab, xalign=0.0))
+            box.add(e)
+        d.body.add(box)
+        d.add_button(_("Sign in"), R_PLAY)
+        d.add_button(_("Cancel"), hl.CANCEL)
+        d.show()
+        r = d.run()
+        url, user, pw = e_url.get_text().strip(), e_user.get_text().strip(), e_pw.get_text()
+        d.destroy()
+        if r != R_PLAY or not url or not user:
+            return
+        base, lib, _i = parse_server_url(url)
+
+        def do():
+            s = Server(base)
+            return s.login(user, pw), lib
+        st["login"] = (Task(do), base, user)
+        status.set_text(_("Signing in..."))
+
+    def after_login():
+        t, base, user = st["login"]
+        done, res, err = t.poll()
+        if not done:
+            return
+        st["login"] = None
+        if err:
+            hl.info(win, _("Signing in failed: %s") % err)
+            show_status()
+            return
+        tok, lib = res
+        cfg.update({"server": base, "token": tok, "user": user})
+        if lib:
+            cfg["library"] = lib
+        config.save(cfg)
+        connect_saved()
+        load_libraries()
+
+    # ---- the libraries and the list ----
+    def load_libraries():
+        st["task"] = ("libs", Task(lambda: st["srv"].libraries()))
+        show_status()
+
+    def set_libraries(libs):
+        st["libs"] = [lb for lb in libs if lb.get("mediaType") == "book"]
+        if not st["libs"]:
+            hl.info(win, _("The server has no library of books for this user"))
+            return
+        want = cfg.get("library")
+        idx = next((i for i, lb in enumerate(st["libs"]) if lb["id"] == want), 0)
+        st["lib"] = st["libs"][idx]["id"]
+        pk = hl.PickerButton(_("Library"), [lb.get("name", "?") for lb in st["libs"]], idx, library_changed)
+        pk.set_size_request(230, -1)
+        picker_box.add(pk)
+        pk.show()
+        fetch_list(new=True)
+
+    def library_changed(p):
+        lb = st["libs"][p.get_active()]
+        st["lib"] = lb["id"]
+        cfg["library"] = lb["id"]
+        config.save(cfg)
+        entry.set_text("")
+        fetch_list(new=True)
+
+    def fetch_list(new=True):
+        if st["task"] and st["task"][0] == "items":
+            return
+        if new:
+            st["items"], st["total"], st["page"], st["mode"] = [], 0, 0, "library"
+            st["query"] = entry.get_text().strip()
+            fill()
+        srv, lib, q, page = st["srv"], st["lib"], st["query"], st["page"]
+
+        def do():
+            if q:
+                items = srv.search(lib, q)
+                return items, len(items), srv.progress_map()
+            items, total = srv.items(lib, page=page, limit=PAGE)
+            return items, total, srv.progress_map()
+        st["task"] = ("items", Task(do))
+        show_status()
+
+    def row(it):
+        md = meta_of(it)
+        dur = (it.get("media") or {}).get("duration") or 0
+        pr = st["progress"].get(it["id"])
+        info = " · ".join(x for x in (md.get("authorName") or "", short_duration(dur) if dur else "",
+                                      "%d %%" % round(pr * 100) if pr else "") if x)
+        mark = MARK_PLAY if st["now_id"] == it["id"] else MARK_CARD if it["id"] in st["card"] else ""
+        pic = it.get("_cover") or (st["covers"].path(it["id"]) if st["covers"] else None)
+        return [pic if pic and os.path.exists(pic) else None, mark + short(md.get("title") or "?") + "\n" + info]
+
+    def fill():
+        store.clear()
+        ids_in_list[:] = [it["id"] for it in st["items"]]
+        if st["cache"]:
+            st["card"] = {m["id"] for _d, m, done in st["cache"].books() if done}
+        for it in st["items"]:
+            store.append(row(it))
+        if st["mode"] == "library" and not st["query"] and len(st["items"]) < st["total"]:
+            store.append([None, _("More books...")])
+
+    def want_covers(items):
+        if st["covers"]:
+            st["covers"].want([it["id"] for it in items])
+
+    def show_status():
+        dl, ln = st["downloads"], st["listener"]
+        if st["login"]:
+            line = _("Signing in...")
+        elif st["task"]:
+            line = _("Loading...")
+        elif st["items"]:
+            line = _("%d of %d books") % (len(st["items"]), st["total"]) if not st["query"] else _("%d found") % len(st["items"])
+        elif not st["srv"]:
+            line = _("Sign in from the menu")
+        else:
+            line = _("Nothing here")
+        if dl and dl.current:
+            line = _("Downloading %s (%s): %d %%") % (short(dl.current[1], 30), dl.text, int(dl.frac * 100))
+            if dl.waiting():
+                line += " · " + _("%d waiting") % dl.waiting()
+        status.set_text(line)
+        if dl and dl.busy():
+            cancel.show()
+        else:
+            cancel.hide()
+
+    def apply_items():
+        t = st["task"]
+        done, res, err = t[1].poll()
+        if not done:
+            return
+        kind = t[0]
+        st["task"] = None
+        if err:
+            hl.info(win, _("The server did not answer: %s") % err)
+        elif kind == "libs":
+            set_libraries(res)
+        else:
+            items, total, prog = res
+            st["items"] += items
+            st["total"], st["progress"] = total, prog
+            st["page"] += 1
+            fill()
+            want_covers(items)
+            if not items and not st["items"]:
+                hl.Banner(win, _("Nothing found"))
+            demo = os.environ.pop("ABS_DEMO", "")                        # self-test / screenshots: "listen=1", "open=2"
+            if demo.startswith("listen=") and st["items"]:
+                listen(st["items"][int(demo[7:])])
+            elif demo.startswith("open=") and st["items"]:
+                hl.timeout(300, lambda: book_window(st["items"][int(demo[5:])]) or False)
+        show_status()
+
+    def book_window(it):
+        """The details of a book, a view of its own on the window stack (Back returns): the text and two big buttons."""
+        md = meta_of(it)
+        on_card = it["id"] in st["card"]
+        w = hl.Window(short(md.get("title") or "?", 34), quit_on_close=False)
+        pr = st["progress"].get(it["id"])
+        dur = (it.get("media") or {}).get("duration") or 0
+        lines = [md.get("title") or "?"]
+        if md.get("subtitle"):
+            lines.append(md["subtitle"])
+        lines.append("")
+        for lab, key in ((_("Author: %s"), "authorName"), (_("Narrator: %s"), "narratorName"), (_("Series: %s"), "seriesName")):
+            if md.get(key):
+                lines.append(lab % md[key])
+        lines.append(_("Length: %s") % hms(dur))
+        if pr:
+            lines.append(_("Listened: %d %%") % round(pr * 100))
+        lines.append(_("On the card: yes, it plays without the network") if on_card else _("On the card: no (the chapter is downloaded when you listen)"))
+        if md.get("description"):
+            lines += ["", short(md["description"], 700)]
+        box = hl.VBox(spacing=6)
+        lab = hl.Label("\n".join(lines), wrap=True, xalign=0.0)
+        lab.set_size_request(760, -1)
+        pa = hl.PannableArea()
+        pa.add_viewport(lab)
+        box.add(pa, expand=True)
+        row_ = hl.HBox(spacing=4, homogeneous=True)
+        b_listen = hl.Button(_("Listen"), size=BTN)
+        b_get = hl.Button(_("Remove from the card") if on_card else _("Download"), size=BTN)
+        row_.add(b_listen, expand=True)
+        row_.add(b_get, expand=True)
+        box.add(row_)
+        w.add(box)
+
+        def do_listen(_b):
+            w.destroy()
+            listen(it)
+
+        def do_get(_b):
+            if on_card:
+                if hl.confirm(w, _("Delete %s from the card?") % short(md.get("title") or "?", 40)):
+                    st["cache"].remove(it["id"])
+                    fill()
+                    refresh_card_views()
+                    w.destroy()
+                return
+            if st["downloads"].add(it["id"], md.get("title") or "?"):
+                hl.Banner(w, _("Added to the downloads"))
+            else:
+                hl.Banner(w, _("It is already in the downloads"))
+            show_status()
+        b_listen.connect("clicked", do_listen)
+        b_get.connect("clicked", do_get)
+        w.show()
+
+    def tapped(_w):
+        i = lv._current
+        if i is None:
+            return
+        if i < len(st["items"]):
+            book_window(st["items"][i])
+        elif st["mode"] == "library" and not st["task"]:
+            fetch_list(new=False)
+    lv.connect("row-activated", tapped)
+
+    # ---- listening ----
+    def make_player():
+        if os.environ.get("ABS_PLAYER") == "none":
+            return NullPlayer(time.monotonic)
+        if not (shutil.which("cmus-remote") and shutil.which("screen")):
+            return None
+        return Cmus()
+
+    def stop_listener(wait=True):
+        ln = st["listener"]
+        if ln:
+            ln.stop()
+            if wait:
+                ln.join(10)
+            st["listener"] = None
+            st["now_id"] = None
+            now.hide()
+            if st["pw"]:
+                st["pw"]["win"].destroy()
+
+    def listen(it):
+        player = make_player()
+        if player is None:
+            hl.info(win, _("cmus and screen are needed for listening (apt-get install cmus screen)"))
+            return
+        stop_listener()
+        st["listener"] = Listener(st["srv"], st["cache"], it["id"], player)
+        st["now_id"] = it["id"]
+        st["range"] = None
+        now.show()
+        fill()
+        open_player()
+
+    SLEEP_CHOICES = [(0, _("Off")), (10, _("10 minutes")), (15, _("15 minutes")), (30, _("30 minutes")), (45, _("45 minutes")), (60, _("1 hour")),
+                     (90, _("1 hour 30 minutes")), (-1, _("End of the chapter"))]
+
+    def pick_window(title, labels, current, on_pick):
+        """A list as a view of its own on the window stack: a tap calls on_pick(index) and goes Back."""
+        w = hl.Window(title, quit_on_close=False)
+        ls = hl.ListStore(1)
+        for lab in labels:
+            ls.append([lab])
+        view = hl.ListView(ls)
+        pa = hl.PannableArea()
+        pa.add(view)
+        w.add(pa)
+
+        def tapped_row(_w):
+            k = view._current
+            if k is not None:
+                w.destroy()
+                on_pick(k)
+        view.connect("row-activated", tapped_row)
+        w.show()
+        if current is not None and 0 <= current < len(labels):
+            view.select(current)
+
+    def choose_chapter():
+        ln = st["listener"]
+        chs = ln.state["chapters"] if ln else []
+        if not chs:
+            hl.Banner(win, _("This book has no chapters"))
+            return
+        labels = ["%d. %s   %s" % (n, short(c["title"], 45), hms(c["start"])) for n, c in enumerate(chs, 1)]
+
+        def go(k):
+            if st["listener"]:
+                st["listener"].seek_to(chs[k]["start"])
+        pick_window(_("Chapters"), labels, ln.state["chapter"], go)
+
+    def choose_sleep():
+        ln = st["listener"]
+        if not ln:
+            return
+
+        def go(k):
+            if not st["listener"]:
+                return
+            minutes = SLEEP_CHOICES[k][0]
+            if minutes == -1:
+                st["listener"].sleep_at_chapter_end()
+                hl.Banner(win, _("It will pause at the end of the chapter"))
+            else:
+                st["listener"].sleep_after(minutes)
+                hl.Banner(win, _("The timer is off") if not minutes else _("It will pause in %d minutes") % minutes)
+        pick_window(_("Sleep timer"), [lab for _m, lab in SLEEP_CHOICES], None, go)
+
+    def open_player():
+        """The player: big buttons, the chapter, the position with a slider, the sleep timer. Back closes the window, the book goes on."""
+        if st["pw"] or not st["listener"]:
+            return
+        w = hl.Window(_("Now playing"), quit_on_close=False)
+        box = hl.VBox(spacing=6)
+        title = hl.Label("", xalign=0.0, wrap=True)
+        chap = hl.Label("", xalign=0.0, wrap=True)
+        posl = hl.Label("", xalign=0.0)
+        seek = hl.Scale(0, 100, 1, 0, None, 0)
+        hl._fn("gtk", "gtk_scale_set_draw_value", None, ctypes.c_void_p, ctypes.c_int)(seek.ptr, 0)
+        r1 = hl.HBox(spacing=4, homogeneous=True)
+        r2 = hl.HBox(spacing=4, homogeneous=True)
+        bt = {}
+        for key, lab, row, fn in (("prev", _("« Chapter"), r1, lambda: st["listener"].chapter(-1)), ("back", _("-30 s"), r1, lambda: st["listener"].seek(-30)),
+                                  ("play", _("Pause"), r1, lambda: st["listener"].toggle()), ("fwd", _("+30 s"), r1, lambda: st["listener"].seek(30)),
+                                  ("next", _("Chapter »"), r1, lambda: st["listener"].chapter(1)),
+                                  ("chapters", _("Chapters"), r2, choose_chapter), ("sleep", _("Sleep timer"), r2, choose_sleep),
+                                  ("stop", _("Stop"), r2, lambda: stop_listener(wait=False))):
+            b = hl.Button(lab, size=BTN)
+            b.connect("clicked", lambda _b, fn=fn: st["listener"] and fn())
+            row.add(b, expand=True)
+            bt[key] = b
+        for wd in (title, chap, posl):
+            box.add(wd)
+        box.add(seek)
+        box.add(r1)
+        box.add(r2)
+        w.add(box)
+        st["pw"] = {"win": w, "title": title, "chap": chap, "pos": posl, "seek": seek, "bt": bt}
+
+        def seek_changed(sc):
+            if not st["setting"]:
+                st["seek_to"] = sc.get_value()
+        seek.connect("value-changed", seek_changed)
+        w.connect("destroy", lambda _w: st.update(pw=None))
+        w.show()
+
+    b_open.connect("clicked", lambda b: open_player())
+
+    def now_tick():
+        ln = st["listener"]
+        if not ln:
+            return
+        s = ln.state
+        if s["done"]:
+            if s["error"]:
+                hl.info(win, _("Listening stopped: %s") % s["error"])
+            elif s["status"] == "finished":
+                hl.Banner(win, _("The book is finished"))
+            st["listener"], st["now_id"] = None, None
+            now.hide()
+            if st["pw"]:
+                st["pw"]["win"].destroy()
+            st["pm"] = Task(st["srv"].progress_map)                  # the percentage in the list moves on
+            fill()
+            return
+        if s["slept"]:
+            s["slept"] = False
+            hl.Banner(win, _("Sleep timer: paused, good night"))
+        getting = s["status"].startswith("downloading") or s["status"] == "starting"
+        if getting:
+            text = _("Getting the chapter: %s") % s["status"] if s["status"] != "starting" else _("Starting...")
+        else:
+            text = "%s %s / %s" % ("||" if s["paused"] else MARK_PLAY.strip(), hms(s["pos"]), hms(s["duration"]))
+        sl = s["sleep"]
+        extra = ""
+        if sl == "chapter":
+            extra = "   " + _("sleep: end of the chapter")
+        elif sl is not None:
+            extra = "   " + _("sleep in %d min") % (int(sl) // 60 + 1)
+        now_label.set_text(short(s["title"], 40) + "   " + text + extra)
+        pw = st["pw"]
+        if pw:
+            pw["title"].set_text(s["title"])
+            chs = s["chapters"]
+            pw["chap"].set_text((_("Chapter %d of %d: %s") % (s["chapter"] + 1, len(chs), short(chs[s["chapter"]]["title"], 60))) if chs else "")
+            pw["pos"].set_text(text + extra)
+            pw["bt"]["play"].set_title(_("Play") if s["paused"] else _("Pause"))
+            if s["duration"]:
+                st["setting"] = True
+                if st.get("range") != s["duration"]:
+                    hl._fn("gtk", "gtk_range_set_range", None, ctypes.c_void_p, ctypes.c_double, ctypes.c_double)(pw["seek"].ptr, 0.0, float(s["duration"]))
+                    st["range"] = s["duration"]
+                pw["seek"].set_value(s["pos"])
+                st["setting"] = False
+            if st["seek_to"] is not None:
+                ln.seek_to(st["seek_to"])
+                st["seek_to"] = None
+
+    # ---- the rest ----
+    def tick():
+        if st["login"]:
+            after_login()
+        if st["task"]:
+            apply_items()
+        cv = st["covers"]
+        if cv:
+            for cid in cv.poll():
+                if cid in ids_in_list:
+                    store.set_value(ids_in_list.index(cid), 0, cv.path(cid))
+                for v in st["views"]:
+                    if cid in v["ids"]:
+                        v["store"].set_value(v["ids"].index(cid), 0, cv.path(cid))
+        cont_tick()
+        dl = st["downloads"]
+        if dl:
+            for item_id, title, err in dl.finished():
+                if err == "cancelled":
+                    hl.Banner(win, _("Download stopped"))
+                elif err:
+                    hl.Banner(win, _("%s: %s") % (short(title, 30), err))
+                else:
+                    hl.Banner(win, _("%s is on the card") % short(title, 30))
+                fill() if st["mode"] == "library" else None
+            show_status()
+        pm = st.get("pm")
+        if pm and pm.poll()[0]:
+            if not pm.poll()[2]:
+                st["progress"] = pm.poll()[1]
+                fill()
+            st["pm"] = None
+        now_tick()
+        return True
+
+    def card_items():
+        books = st["cache"].books() if st["cache"] else []
+        return [{"id": m["id"], "_cover": os.path.join(d, "cover.jpg"),
+                 "media": {"duration": m.get("duration"), "metadata": {"title": m.get("title"), "authorName": m.get("author"), "narratorName": m.get("narrator"),
+                                                                       "seriesName": m.get("series"), "description": m.get("description")}}}
+                for d, m, done in books if done]
+
+    def books_window(title, mode):
+        """A list of books as a view of its own on the window stack (Books on the card, Continue listening); a tap opens the book."""
+        w = hl.Window(title, quit_on_close=False)
+        box = hl.VBox(spacing=2)
+        label = hl.Label("", xalign=0.0)
+        vstore = hl.ListStore(2, pixbuf_columns=(0,), image_size=(64, 64))
+        vlv = hl.ListView(vstore)
+        pa = hl.PannableArea()
+        pa.add(vlv)
+        box.add(label)
+        box.add(pa, expand=True)
+        w.add(box)
+        v = {"win": w, "store": vstore, "ids": [], "items": [], "label": label, "mode": mode, "alive": True}
+
+        def tapped_v(_w):
+            k = vlv._current
+            if k is not None and k < len(v["items"]):
+                book_window(v["items"][k])
+        vlv.connect("row-activated", tapped_v)
+        w.connect("destroy", lambda _w: (v.update(alive=False), st["views"].remove(v) if v in st["views"] else None))
+        st["views"].append(v)
+        w.show()
+        return v
+
+    def view_fill(v, text=""):
+        if not v["alive"]:
+            return
+        v["store"].clear()
+        v["ids"] = [it["id"] for it in v["items"]]
+        for it in v["items"]:
+            v["store"].append(row(it))
+        v["label"].set_text(text or (_("%d books") % len(v["items"])))
+        want_covers(v["items"])
+
+    def refresh_card_views():
+        for v in list(st["views"]):
+            if v["mode"] == "card":
+                v["items"] = card_items()
+                view_fill(v, _("%d books on the card") % len(v["items"]))
+
+    def show_card():
+        items = card_items()
+        if not items:
+            hl.Banner(win, _("No book is on the card"))
+            return
+        if st["cache"]:
+            st["card"] = {it["id"] for it in items}
+        v = books_window(_("Books on the card"), "card")
+        v["items"] = items
+        view_fill(v, _("%d books on the card") % len(items))
+
+    def show_continue():
+        if not st["srv"]:
+            return
+        srv = st["srv"]
+
+        def do():
+            return srv.in_progress(), srv.progress_map()
+        v = books_window(_("Continue listening"), "continue")
+        v["label"].set_text(_("Loading..."))
+        st["cont"] = (Task(do), v)
+
+    def cont_tick():
+        c = st["cont"]
+        if not c or not c[0].poll()[0]:
+            return
+        st["cont"] = None
+        t, v = c
+        _d, res, err = t.poll()
+        if err:
+            hl.info(win, _("The server did not answer: %s") % err)
+            if v["alive"]:
+                v["win"].destroy()
+            return
+        items, prog = res
+        st["progress"] = prog
+        if not items:
+            hl.Banner(win, _("Nothing is in progress"))
+            if v["alive"]:
+                v["win"].destroy()
+            return
+        v["items"] = items
+        view_fill(v, _("%d books in progress") % len(items))
+
+    def stop_downloads():
+        if st["downloads"]:
+            st["downloads"].cancel()
+
+    def quit_app():
+        stop_listener()
+        hl.quit()
+
+    menu = hl.AppMenu()
+    menu.add(_("Continue listening"), lambda b: show_continue())
+    menu.add(_("Books on the card"), lambda b: show_card())
+    menu.add(_("All books"), lambda b: st["srv"] and fetch_list(new=True))
+    menu.add(_("Stop downloads"), lambda b: stop_downloads())
+    menu.add(_("Sign in"), lambda b: login_dialog())
+    menu.add(_("About"), lambda b: hl.info(win, ABOUT % (__version__, st["cache"].root if st["cache"] else "MyDocs/Audiobooks")))
+    menu.add(_("Quit"), lambda b: quit_app())
+    win.set_menu(menu)
+    win.connect("destroy", lambda w: stop_listener())              # closing the application ends the listening and reports the position
+    atexit.register(lambda: stop_listener())
+
+    def search_now():
+        if st["srv"]:
+            fetch_list(new=True)
+    go.connect("clicked", lambda b: search_now())
+    entry.connect("activate", lambda e: search_now())
+
+    def key(keyval, state_mask, hw):
+        if keyval == KEY_RETURN:
+            search_now()
+            return True
+        return False
+    win.on_key(key)
+    cancel.connect("clicked", lambda b: stop_downloads())
+
+    hl.timeout(200, tick)
+    win.show()
+    now.hide()
+    cancel.hide()
+    if connect_saved():
+        load_libraries()
+    else:
+        show_status()
+        hl.timeout(300, lambda: login_dialog() or False)
+    if os.environ.get("ABS_TIMEOUT"):
+        hl.timeout(int(os.environ["ABS_TIMEOUT"]) * 1000, lambda: hl.quit() or False)
+    hl.main()
+
+
+if __name__ == "__main__":
+    main()

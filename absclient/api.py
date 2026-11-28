@@ -104,6 +104,10 @@ class Server:
     def item(self, item_id):
         return self.request("GET", f"/api/items/{item_id}?expanded=1")
 
+    def progress_map(self):
+        """{item id: 0..1} for everything the user has started (one call, for the marks in a list)."""
+        return {m["libraryItemId"]: m.get("progress") or 0.0 for m in self.me().get("mediaProgress", []) if m.get("libraryItemId")}
+
     def progress(self, item_id):
         try:
             return self.request("GET", f"/api/me/progress/{item_id}")

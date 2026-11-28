@@ -1,9 +1,21 @@
 # abs-client
 
 A small [Audiobookshelf](https://www.audiobookshelf.org/) client written in Python (standard library only), for the Nokia N900 and for a PC.
-A terminal client now, a Hildon GUI later (it will use the same `absclient` package).
+A touch window (`abs-hildon`, "Audiobooks" in the menu) and a terminal client (`abs-cli`), both on the same `absclient` package.
 
-## Use
+## The window (Audiobooks)
+
+Menu entry **Audiobooks** (or `abs-hildon`). The first start asks for the server address (the one of the web page), the user and the password; only the token is kept.
+At the top: the library (a list of the libraries that hold books), the search field and **Search**. The list shows the covers, the title, the author, the length and
+how much you have listened (**√** marks a book that is on the card). Every view is a window on the native Hildon **window stack** (the Back arrow in the title bar returns): the details of a book (**Listen**, **Download** or **Remove from the card**), the lists *Continue listening* and *Books on the card*, the chapters, the sleep timer and the player.
+While a book is on, the **player** opens in a window of its own with big touch buttons (the thumb height of Hildon, one plate each): the previous and next chapter, -30 s, Pause, +30 s, the list of **Chapters**, the **Sleep timer** and Stop; a slider shows the position (drag to seek). Back closes the window and the book goes on (a slim bar at the bottom of the list shows it and the Player button opens it again). A book without chapters uses its files as chapters.
+
+The **sleep timer** (10 minutes to 1 h 30 min, or the end of the chapter) pauses the book and reports the position to the server at once; the remaining time is shown in the bar and in the player. The title bar menu has
+*Continue listening*, *Books on the card*, *All books*, *Stop downloads*, *Sign in*. Downloads go one at a time; the position goes back to the server every minute and when you stop.
+Where the metadata is kept: `book.json` in the folder of each downloaded book (title, author, narrator, series, description, chapters, files), next to the cover.
+Podcasts and listening to a card book while the server is out of reach are not done yet.
+
+## The terminal
 
     abs-cli login http://server:13378/audiobookshelf USER    # the address of the web interface; asks for the password
     abs-cli libs                  # the libraries, numbered

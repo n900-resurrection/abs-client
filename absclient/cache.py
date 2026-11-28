@@ -91,6 +91,9 @@ class BookCache:
     def save_meta(self, item):
         md = item["media"]["metadata"]
         meta = {"id": item["id"], "title": md.get("title"), "author": md.get("authorName"), "duration": item["media"].get("duration"),
+                "narrator": md.get("narratorName"), "series": md.get("seriesName"), "description": md.get("description"), "genres": md.get("genres"),
+                "year": md.get("publishedYear"),
+                "chapters": [{"start": c.get("start"), "end": c.get("end"), "title": c.get("title")} for c in item["media"].get("chapters") or []],
                 "files": [{"index": f.get("index"), "file": os.path.basename(self.local_path(item, f)), "size": f["metadata"].get("size"),
                            "duration": f.get("duration")} for f in self.files(item)]}
         os.makedirs(self.book_dir(item), exist_ok=True)

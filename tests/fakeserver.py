@@ -12,7 +12,10 @@ BOOKS = [
 ]
 FILES = {"b1": [("f1", 1800.0), ("f2", 1800.0)], "b2": [("g1", 7200.0)]}
 DATA = {"f1": b"first-file-" * 5000, "f2": b"second-file-" * 3000, "g1": b"only-file-" * 4000}      # the bytes of the audio files
+CHAPTERS = {"b2": [{"id": 0, "start": 0.0, "end": 2000.0, "title": "Prologue"}, {"id": 1, "start": 2000.0, "end": 5000.0, "title": "The Map Room"},
+                   {"id": 2, "start": 5000.0, "end": 7200.0, "title": "Epilogue"}]}
 COVER = b"\xff\xd8fake-jpeg"
+COVERS = {}                  # item id -> bytes of its cover (the demo of the emulator has real pictures)
 
 
 def audio_files(i):
@@ -68,6 +71,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(401, {"error": "bad"})
         if not self._authed():
             return self._send(401, {"error": "no token"})
+        if p == "/api/me":
+            return self._send(200, {"id": "u1", "mediaProgress": [dict(v, libraryItemId=k) for k, v in st.progress.items()]})
         if p == "/api/libraries":
             return self._send(200, {"libraries": [{"id": "lib1", "name": "Books", "mediaType": "book"}, {"id": "lib2", "name": "Talks", "mediaType": "book"}]})
         if p == "/api/libraries/lib1/items":
@@ -111,9 +116,10 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith("/api/items/") and p.endswith("/cover"):
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(COVER)))
+            body = COVERS.get(p.split("/")[3], COVER)
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(COVER)
+            self.wfile.write(body)
             return
         if p.startswith("/api/items/") and p.endswith("/play") and method == "POST":
             i = p.split("/")[3]
@@ -132,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
             b = [b for b in BOOKS if b["id"] == i]
             if not b:
                 return self._send(404, {})
-            return self._send(200, dict(b[0], media=dict(b[0]["media"], audioFiles=audio_files(i), chapters=[])))
+            return self._send(200, dict(b[0], media=dict(b[0]["media"], audioFiles=audio_files(i), chapters=CHAPTERS.get(i, []))))
         if p.startswith("/api/session/") and method == "POST":
             sid, act = p.split("/")[3], p.split("/")[4]
             body = self._body()
@@ -154,11 +160,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Fake:
-    def __init__(self):
-        self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    def __init__(self, host="127.0.0.1", public=None):
+        """host: the address to listen on ("0.0.0.0" so that a phone can reach it); public: the address the clients are told."""
+        self.httpd = HTTPServer((host, 0), Handler)
         self.httpd.state = self.state = State()
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
-        self.base = "http://127.0.0.1:%d%s" % (self.httpd.server_port, PREFIX)
+        self.base = "http://%s:%d%s" % (public or host, self.httpd.server_port, PREFIX)
 
     def stop(self):
         self.httpd.shutdown()
