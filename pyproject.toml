@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "abs-client"
+version = "0.2.0"
+description = "A small Audiobookshelf client (terminal now, a Hildon GUI later) that runs on the Nokia N900 and on a PC"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = []                      # the standard library only: the phone has no pip
+
+[project.scripts]
+abs-cli = "absclient.cli:main"
+
+[tool.setuptools]
+packages = ["absclient"]

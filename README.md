@@ -1,0 +1,41 @@
+# abs-client
+
+A small [Audiobookshelf](https://www.audiobookshelf.org/) client written in Python (standard library only), for the Nokia N900 and for a PC.
+A terminal client now, a Hildon GUI later (it will use the same `absclient` package).
+
+## Use
+
+    abs-cli login http://server:13378/audiobookshelf USER    # the address of the web interface; asks for the password
+    abs-cli libs                  # the libraries, numbered
+    abs-cli use 2                 # switch the library the other commands use (number, name or id)
+    abs-cli ls -n 20 -p 1         # list (page 1); -l NAME works for one command only
+    abs-cli search potter
+    abs-cli continue              # what you are listening to
+    abs-cli info 3                # a number from the last list, or an id
+    abs-cli play 3                # plays; the position goes back to the server
+abs-cli download 3            # the whole book to the card, for later without the network
+abs-cli downloads             # the books on the card (rm N deletes one)
+
+Keys while playing: space pause, left/right -/+30 s, `,` `.` -/+10 s, up/down -/+5 min, `q` quit.
+
+- The token is kept in `~/.config/abs-client/config.json` (mode 600); the password is never stored. `ABS_PASSWORD` can give it for a script.
+- A book of several files is one book with one position. The position is reported every minute and at the end; the time you really
+  listened (pauses do not count) is reported too.
+- **Players.** On the phone: **cmus** (run in a `screen`, driven by `cmus-remote`; its ffmpeg has no network protocols, so the files of the book are first
+  downloaded to the card, the next one while you listen). On a PC: `--player mplayer` streams from the server. `--player none` plays nothing and only
+  moves the clock (to try the sync). The stock mplayer of the N900 crashes at start (SIGSEGV), so it is not used there.
+- **The card.** Files go to `~/MyDocs/Audiobooks/<author>/<title>/` (`01 - name.mp3`, `cover.jpg`, `book.json`): visible in the file manager, playable
+  by any other player. An interrupted download is continued. The folder can be changed with `audiobooks_dir` in the config file.
+- The volume is the one of the phone (the volume item of the status menu): cmus is started with the PulseAudio restore id of the role `x-maemo`, like nplay
+  (cmus itself gives its stream the role `music`, which has a volume of its own).
+- Podcasts are listed but cannot be played yet (an episode has to be chosen).
+
+## Install
+
+- **PC:** `pip install .` (or `pipx install .`) in this directory; `mplayer` (streaming) or `cmus` and `screen` are needed for sound.
+- **N900:** the package `abs-client` (`apt-get install abs-client`); it depends on `python3.11`, `cmus` and `screen`. Build: `make -C apps/abs-client deb`.
+
+## Tests
+
+`python3 -m unittest discover -s tests` runs the checks against a fake server (fictional books) and a fake mplayer and a fake cmus-remote.
+`make -C apps/abs-client test` runs them on the phone, together with a check of the real cmus (a quiet tone, position, seek, pause).
