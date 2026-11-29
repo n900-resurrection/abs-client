@@ -13,20 +13,21 @@ While a book is on, the **player** opens in a window of its own with big touch b
 The **sleep timer** (10 minutes to 1 h 30 min, or the end of the chapter) pauses the book and reports the position to the server at once; the remaining time is shown in the bar and in the player. The title bar menu has
 *Continue listening*, *Books on the card*, *All books*, *Stop downloads*, *Sign in*. Downloads go one at a time; the position goes back to the server every minute and when you stop.
 Where the metadata is kept: `book.json` in the folder of each downloaded book (title, author, narrator, series, description, chapters, files), next to the cover.
-Podcasts and listening to a card book while the server is out of reach are not done yet.
+Podcast libraries work: a podcast opens its list of episodes (the list opens at the one to go on with), and a podcast is listened to like a book whose **chapters are the episodes**: when one ends the next one goes on, the player has the buttons and the list of episodes, a slider over the whole podcast and one over the episode, the position is kept per episode and the next one is downloaded while you listen. Menu > Episode order sets oldest first (default, like chapters) or newest first; the order of the list is the order of listening. Listening to a card book while the server is out of reach is not done yet.
 
 ## The terminal
-
-    abs-cli login http://server:13378/audiobookshelf USER    # the address of the web interface; asks for the password
-    abs-cli libs                  # the libraries, numbered
-    abs-cli use 2                 # switch the library the other commands use (number, name or id)
-    abs-cli ls -n 20 -p 1         # list (page 1); -l NAME works for one command only
-    abs-cli search potter
-    abs-cli continue              # what you are listening to
-    abs-cli info 3                # a number from the last list, or an id
-    abs-cli play 3                # plays; the position goes back to the server
+```bash
+abs-cli login http://server:13378/audiobookshelf USER    # the address of the web interface; asks for the password
+abs-cli libs                  # the libraries, numbered
+abs-cli use 2                 # switch the library the other commands use (number, name or id)
+abs-cli ls -n 20 -p 1         # list (page 1); -l NAME works for one command only
+abs-cli search potter
+abs-cli continue              # what you are listening to
+abs-cli info 3                # a number from the last list, or an id
+abs-cli play 3                # plays; the position goes back to the server
 abs-cli download 3            # the whole book to the card, for later without the network
 abs-cli downloads             # the books on the card (rm N deletes one)
+```
 
 Keys while playing: space pause, left/right -/+30 s, `,` `.` -/+10 s, up/down -/+5 min, `q` quit.
 
@@ -40,7 +41,7 @@ Keys while playing: space pause, left/right -/+30 s, `,` `.` -/+10 s, up/down -/
   by any other player. An interrupted download is continued. The folder can be changed with `audiobooks_dir` in the config file.
 - The volume is the one of the phone (the volume item of the status menu): cmus is started with the PulseAudio restore id of the role `x-maemo`, like nplay
   (cmus itself gives its stream the role `music`, which has a volume of its own).
-- Podcasts are listed but cannot be played yet (an episode has to be chosen).
+- Podcasts: no download of new episodes from the feed (the server does that); the terminal client plays one episode at a time.
 
 ## Install
 

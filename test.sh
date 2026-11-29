@@ -2,7 +2,7 @@ TEST_NAME=abs-client
 need_pkg abs-client
 ok in-path sh -c 'command -v abs-cli'
 contains runs "abs-cli" sh -c 'abs-cli --help'
-contains version "0.1.0" sh -c 'abs-cli --version'
+contains version "0.8.0" sh -c 'abs-cli --version'
 ok desktop-entry test -r /usr/share/applications/hildon/abs-client.desktop
 ok modules sh -c '/opt/python3/bin/python3 -c "import hildonlite; hildonlite.Scale, hildonlite.PannableArea, hildonlite.PickerButton, hildonlite.Dialog"'
 ok gui-syntax /opt/python3/bin/python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" /opt/abs-client/abs-hildon

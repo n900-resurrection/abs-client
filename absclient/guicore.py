@@ -171,7 +171,7 @@ class Covers:
         self._thread = None
 
     def path(self, item_id):
-        return os.path.join(self.folder, "%s-%d.jpg" % (item_id, self.size))
+        return os.path.join(self.folder, "%s-%d.jpg" % (item_id.replace("/", "_"), self.size))
 
     def want(self, ids):
         """Replace what is waiting by these ids (a new list): those already on disk are not fetched again."""
@@ -215,10 +215,12 @@ class Listener:
     """The listening, in a thread: it brings the files to the card, plays them and reports the position. The window reads `state` and sends
     commands (toggle, seek, stop); nothing in it blocks the window."""
 
-    def __init__(self, server, cache, item_id, player, clock=time.monotonic):
+    def __init__(self, server, cache, item_id, player, clock=time.monotonic, newest_first=False):
         self.server, self.cache, self.item_id, self.player, self.clock = server, cache, item_id, player, clock
+        self.newest_first = newest_first            # the order of the episodes of a podcast, which is the order they are played in
+        self.queue, self.qi, self.offsets = None, 0, []
         self.state = {"title": "", "pos": 0.0, "duration": 0.0, "paused": False, "status": "starting", "error": None, "done": False,
-                      "chapters": [], "chapter": 0, "sleep": None, "slept": False}
+                      "chapters": [], "chapter": 0, "sleep": None, "slept": False, "podcast": False}
         self._sleep = None                          # ("time", deadline) | ("chapter", end position) | None
         self._cmd = queue.Queue()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -251,35 +253,104 @@ class Listener:
     def join(self, timeout=10):
         self._thread.join(timeout)
 
+    # ---- the listening ----
+    def _playback(self, key, item, start=None):
+        """The session on the server and the Playback of one item (a book, or one episode). start: where to begin; without it the saved position,
+        except that an episode that was heard to its end begins at the start."""
+        sess = self.server.play(key)
+        if start is not None:
+            sess["currentTime"] = start
+        elif "/" in key and (sess.get("currentTime") or 0) >= (sess.get("duration") or 0) - 10:
+            sess["currentTime"] = 0
+        by_ino = {str(f["ino"]): f for f in self.cache.files(item)}
+        local = getattr(self.player, "local_only", False) or self.cache.is_complete(item)
+        fetch = prefetch = None
+        if local:
+            def fetch(tr):
+                f = by_ino[str(tr["ino"])]
+                if self.cache.has_file(item, f):
+                    return self.cache.local_path(item, f)
+
+                def progress(done, total):
+                    self.state["status"] = "downloading %d%%" % (done * 100 // total) if total else "downloading"
+                return self.cache.fetch(item, f, progress)
+
+            def prefetch(tr):
+                self.cache.prefetch(item, by_ino[str(tr["ino"])])
+        pb = Playback(self.server, sess, self.player, clock=self.clock, fetch=fetch, prefetch=prefetch)
+        pb.start()
+        if local and self.queue and self.qi + 1 < len(self.queue):         # the first file of the next episode comes while this one plays
+            nxt = self.queue[self.qi + 1]
+            for f in self.cache.files(nxt)[:1]:
+                self.cache.prefetch(nxt, f)
+        return pb, sess
+
+    def _load_queue(self, st):
+        """A podcast episode is listened to as a chapter of the whole podcast: the episodes in the order of the list are the chapters, and when one ends
+        the next one begins. Returns the item of the episode that was asked for."""
+        eps = self.server.episodes(self.item_id.split("/")[0], self.newest_first)
+        keys = [e["id"] for e in eps]
+        if self.item_id not in keys:
+            return self.server.item(self.item_id)
+        self.queue, self.qi = eps, keys.index(self.item_id)
+        st["podcast"] = True
+        t = 0.0
+        self.offsets = []
+        for e in eps:
+            self.offsets.append(t)
+            t += float((e.get("media") or {}).get("duration") or 0)
+        st["duration"] = t
+        st["chapters"] = [{"start": self.offsets[n], "end": self.offsets[n] + float((e.get("media") or {}).get("duration") or 0),
+                           "title": e["media"]["metadata"].get("title") or "Episode %d" % (n + 1)} for n, e in enumerate(eps)]
+        return eps[self.qi]
+
+    def _switch(self, pb, idx, start=None):
+        """Close the listening to the current episode (its position goes to the server) and begin the episode idx of the queue."""
+        pb.close(stop_player=False)
+        self.qi = idx
+        item = self.queue[idx]
+        pb, sess = self._playback(item["id"], item, start)
+        return pb
+
     def _run(self):
         st = self.state
         pb = None
         try:
-            item = self.server.item(self.item_id)
-            st["title"] = item["media"]["metadata"].get("title") or "?"
-            sess = self.server.play(self.item_id)
-            st["duration"] = sess.get("duration") or item["media"].get("duration") or 0
-            st["chapters"] = chapters_of(item, sess)
-            by_ino = {str(f["ino"]): f for f in self.cache.files(item)}
-            local = getattr(self.player, "local_only", False) or self.cache.is_complete(item)
-            fetch = prefetch = None
-            if local:
-                def fetch(tr):
-                    f = by_ino[str(tr["ino"])]
-                    if self.cache.has_file(item, f):
-                        return self.cache.local_path(item, f)
-
-                    def progress(done, total):
-                        st["status"] = "downloading %d%%" % (done * 100 // total) if total else "downloading"
-                    p = self.cache.fetch(item, f, progress)
-                    return p
-
-                def prefetch(tr):
-                    self.cache.prefetch(item, by_ino[str(tr["ino"])])
-            pb = Playback(self.server, sess, self.player, clock=self.clock, fetch=fetch, prefetch=prefetch)
-            pb.start()
+            item = self.server.item(self.item_id) if "/" not in self.item_id else None
+            if item is None:
+                item = self._load_queue(st)
+            if self.queue:
+                st["title"] = item["media"]["metadata"].get("authorName") or "?"
+            else:
+                st["title"] = item["media"]["metadata"].get("title") or "?"
+            pb, sess = self._playback(self.item_id, item)
+            if not self.queue:
+                st["duration"] = sess.get("duration") or item["media"].get("duration") or 0
+                st["chapters"] = chapters_of(item, sess)
             st["status"] = "playing"
-            while not pb.finished:
+
+            def where():
+                return (self.offsets[self.qi] if self.queue else 0.0) + pb.position()
+
+            def goto(t):
+                """Go to the time t of the whole book (or podcast: the episode that holds it)."""
+                nonlocal pb
+                if not self.queue:
+                    pb.seek_to(t)
+                    return
+                idx = max(n for n, o in enumerate(self.offsets) if o <= max(0.0, t) + 0.001)
+                local = max(0.0, t - self.offsets[idx])
+                if idx == self.qi:
+                    pb.seek_to(local)
+                else:
+                    pb = self._switch(pb, idx, local)
+
+            while True:
+                if pb.finished:
+                    if self.queue and self.qi + 1 < len(self.queue):             # the episode ended: the next one goes on
+                        pb = self._switch(pb, self.qi + 1)
+                        continue
+                    break
                 try:
                     cmd, arg = self._cmd.get(timeout=0.5)
                 except queue.Empty:
@@ -289,18 +360,19 @@ class Listener:
                 if cmd == "toggle":
                     pb.toggle()
                 elif cmd == "seek":
-                    pb.seek(arg)
+                    goto(where() + arg)
                 elif cmd == "seek_to":
-                    pb.seek_to(arg)
+                    goto(arg)
                 elif cmd == "chapter":
                     chs = st["chapters"]
                     if chs:
-                        i = chapter_index(chs, pb.position())
+                        gp = where()
+                        i = chapter_index(chs, gp)
                         if arg > 0:
                             if i + 1 < len(chs):
-                                pb.seek_to(chs[i + 1]["start"])
+                                goto(chs[i + 1]["start"])
                         else:
-                            pb.seek_to(chs[i]["start"] if pb.position() - chs[i]["start"] > 3 or i == 0 else chs[i - 1]["start"])
+                            goto(chs[i]["start"] if gp - chs[i]["start"] > 3 or i == 0 else chs[i - 1]["start"])
                 elif cmd == "sleep":
                     if arg is None:
                         self._sleep = None
@@ -308,9 +380,10 @@ class Listener:
                         self._sleep = ("time", self.clock() + arg[1])
                     else:
                         chs = st["chapters"]
-                        self._sleep = ("chapter", chs[chapter_index(chs, pb.position())]["end"] if chs else st["duration"])
+                        self._sleep = ("chapter", chs[chapter_index(chs, where())]["end"] if chs else st["duration"])
                 pb.tick()
-                st["pos"], st["paused"] = pb.position(), pb.paused
+                gp = where()
+                st["pos"], st["paused"] = gp, pb.paused
                 st["status"] = "paused" if pb.paused else "playing"
                 st["chapter"] = chapter_index(st["chapters"], st["pos"]) if st["chapters"] else 0
                 sl = self._sleep

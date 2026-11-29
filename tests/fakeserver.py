@@ -14,6 +14,14 @@ FILES = {"b1": [("f1", 1800.0), ("f2", 1800.0)], "b2": [("g1", 7200.0)]}
 DATA = {"f1": b"first-file-" * 5000, "f2": b"second-file-" * 3000, "g1": b"only-file-" * 4000}      # the bytes of the audio files
 CHAPTERS = {"b2": [{"id": 0, "start": 0.0, "end": 2000.0, "title": "Prologue"}, {"id": 1, "start": 2000.0, "end": 5000.0, "title": "The Map Room"},
                    {"id": 2, "start": 5000.0, "end": 7200.0, "title": "Epilogue"}]}
+DATA["pe1"] = b"talk-one-" * 4000
+DATA["pe2"] = b"talk-two-" * 5000
+PODCASTS = [{"id": "p1", "mediaType": "podcast", "media": {"metadata": {"title": "Evening Talks", "author": "Cy Demo"}, "numEpisodes": 2}}]
+EPISODES = {"p1": [
+    {"id": "e1", "index": 1, "title": "First talk", "publishedAt": 1000, "duration": 600.0, "description": "<p>About <b>maps</b> &amp; roads</p>", "chapters": [],
+     "audioFile": {"index": 1, "ino": "pe1", "duration": 600.0, "metadata": {"filename": "first.mp3", "size": len(DATA["pe1"])}}},
+    {"id": "e2", "index": 2, "title": "Second talk", "publishedAt": 2000, "duration": 900.0, "description": "", "chapters": [],
+     "audioFile": {"index": 1, "ino": "pe2", "duration": 900.0, "metadata": {"filename": "second.mp3", "size": len(DATA["pe2"])}}}]}
 COVER = b"\xff\xd8fake-jpeg"
 COVERS = {}                  # item id -> bytes of its cover (the demo of the emulator has real pictures)
 
@@ -72,18 +80,33 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             return self._send(401, {"error": "no token"})
         if p == "/api/me":
-            return self._send(200, {"id": "u1", "mediaProgress": [dict(v, libraryItemId=k) for k, v in st.progress.items()]})
+            prog = []
+            for k, v in st.progress.items():
+                item_id, _, ep = k.partition("/")
+                prog.append(dict(v, libraryItemId=item_id, **({"episodeId": ep} if ep else {})))
+            return self._send(200, {"id": "u1", "mediaProgress": prog})
         if p == "/api/libraries":
-            return self._send(200, {"libraries": [{"id": "lib1", "name": "Books", "mediaType": "book"}, {"id": "lib2", "name": "Talks", "mediaType": "book"}]})
+            return self._send(200, {"libraries": [{"id": "lib1", "name": "Books", "mediaType": "book"}, {"id": "lib2", "name": "Talks", "mediaType": "book"},
+                                                  {"id": "lib3", "name": "Podcasts", "mediaType": "podcast"}]})
+        if p == "/api/libraries/lib3/items":
+            return self._send(200, {"results": PODCASTS, "total": len(PODCASTS), "page": 0})
+        if p == "/api/libraries/lib3/search":
+            q = self.path.split("q=")[1].split("&")[0].lower().replace("+", " ")
+            return self._send(200, {"podcast": [{"libraryItem": b} for b in PODCASTS if q in b["media"]["metadata"]["title"].lower()]})
         if p == "/api/libraries/lib1/items":
             return self._send(200, {"results": BOOKS, "total": len(BOOKS), "page": 0})
         if p == "/api/libraries/lib1/search":
             q = self.path.split("q=")[1].split("&")[0].lower().replace("+", " ")
             return self._send(200, {"book": [{"libraryItem": b} for b in BOOKS if q in b["media"]["metadata"]["title"].lower()]})
         if p == "/api/me/items-in-progress":
-            return self._send(200, {"libraryItems": [b for b in BOOKS if b["id"] in st.progress]})
+            out = [b for b in BOOKS if b["id"] in st.progress]
+            for k in st.progress:
+                if "/" in k:
+                    item_id, _, ep = k.partition("/")
+                    out.append(dict(PODCASTS[0], recentEpisode=[e for e in EPISODES[item_id] if e["id"] == ep][0]))
+            return self._send(200, {"libraryItems": out})
         if p.startswith("/api/me/progress/"):
-            i = p.rsplit("/", 1)[1]
+            i = p[len("/api/me/progress/"):]
             return self._send(200, st.progress[i]) if i in st.progress else self._send(404, {})
         if p.startswith("/api/items/") and "/file/" in p:
             body = DATA.get(p.rsplit("/", 1)[1])
@@ -121,6 +144,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if p.startswith("/api/items/") and "/play/" in p and method == "POST":
+            parts = p.split("/")
+            i, e = parts[3], parts[5]
+            st.plays.append(dict(self._body(), episode=e))
+            ep = [x for x in EPISODES[i] if x["id"] == e][0]
+            key = i + "/" + e
+            sess = {"id": "s-%s_%s" % (i, e), "libraryItemId": i, "episodeId": e, "displayTitle": ep["title"], "displayAuthor": "Cy Demo", "duration": ep["duration"],
+                    "currentTime": st.progress.get(key, {}).get("currentTime", 0),
+                    "audioTracks": [{"index": 1, "ino": ep["audioFile"]["ino"], "startOffset": 0.0, "duration": ep["duration"],
+                                     "contentUrl": "/public/session/s-%s_%s/track/1" % (i, e), "mimeType": "audio/mpeg"}]}
+            st.sessions[sess["id"]] = sess
+            return self._send(200, sess)
         if p.startswith("/api/items/") and p.endswith("/play") and method == "POST":
             i = p.split("/")[3]
             st.plays.append(self._body())
@@ -133,6 +168,9 @@ class Handler(BaseHTTPRequestHandler):
                     "displayAuthor": "x", "duration": offs, "currentTime": at, "audioTracks": tracks}
             st.sessions[sess["id"]] = sess
             return self._send(200, sess)
+        if p.startswith("/api/items/") and p.split("/")[3] in EPISODES:
+            i = p.split("/")[3]
+            return self._send(200, dict(PODCASTS[0], media=dict(PODCASTS[0]["media"], episodes=EPISODES[i])))
         if p.startswith("/api/items/"):
             i = p.split("/")[3]
             b = [b for b in BOOKS if b["id"] == i]
@@ -144,11 +182,11 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
             if act == "sync":
                 st.syncs.append((sid, body))
-                st.progress[sid[2:]] = {"currentTime": body["currentTime"], "progress": body["currentTime"] / body.get("duration", 1)}
+                st.progress[sid[2:].replace("_", "/")] = {"currentTime": body["currentTime"], "progress": body["currentTime"] / body.get("duration", 1)}
             elif act == "close":
                 st.closed.append((sid, body))
                 if body.get("currentTime") is not None:
-                    st.progress[sid[2:]] = {"currentTime": body["currentTime"], "progress": body["currentTime"] / st.sessions[sid]["duration"]}
+                    st.progress[sid[2:].replace("_", "/")] = {"currentTime": body["currentTime"], "progress": body["currentTime"] / st.sessions[sid]["duration"]}
             return self._send(200, {})
         return self._send(404, {})
 

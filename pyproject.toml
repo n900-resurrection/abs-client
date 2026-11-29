@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "abs-client"
-version = "0.6.1"
+version = "0.8.0"
 description = "A small Audiobookshelf client (terminal now, a Hildon GUI later) that runs on the Nokia N900 and on a PC"
 readme = "README.md"
 license = {text = "MIT"}

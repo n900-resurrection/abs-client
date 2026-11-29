@@ -66,6 +66,84 @@ class MarksTest(GuiCase):
         self.assertEqual(self.srv.progress_map(), {"b2": 0.25})
 
 
+class PodcastListenerTest(GuiCase):
+    """A podcast is a book whose chapters are the episodes: when one ends, the next one goes on."""
+
+    def start(self, key="p1/e1", **kw):
+        self.clock = Clock()
+        self.pl = NullPlayer(self.clock)
+        ln = Listener(self.srv, self.cache, key, self.pl, clock=self.clock, **kw)
+        self.assertTrue(wait(lambda: ln.state["status"] == "playing"))
+        return ln
+
+    def test_the_podcast_is_the_book_and_the_episodes_are_its_chapters(self):
+        ln = self.start()
+        self.assertEqual(ln.state["title"], "Evening Talks")
+        self.assertEqual([(c["title"], c["start"], c["end"]) for c in ln.state["chapters"]], [("First talk", 0.0, 600.0), ("Second talk", 600.0, 1500.0)])
+        self.assertEqual(ln.state["duration"], 1500.0)
+        ln.stop()
+        ln.join()
+
+    def test_when_an_episode_ends_the_next_one_begins(self):
+        ln = self.start()
+        self.clock.t += 601
+        self.assertTrue(wait(lambda: ln.qi == 1 and self.fake.state.closed and self.fake.state.plays[-1]["episode"] == "e2"))
+        self.assertTrue(wait(lambda: self.pl._t0 == self.clock.t))                 # the second episode really plays now (it began at this time)
+        self.assertTrue(wait(lambda: ln.state["chapter"] == 1 and ln.state["status"] == "playing"))
+        self.assertGreaterEqual(ln.state["pos"], 600)
+        sid, body = self.fake.state.closed[0]
+        self.assertEqual(sid, "s-p1_e1")
+        self.assertEqual(body["currentTime"], 600.0)                              # the first one is reported as heard to its end
+        self.assertEqual(self.fake.state.plays[-1]["episode"], "e2")
+        self.clock.t += 901                                                       # the last one ends: the listening ends
+        self.assertTrue(wait(lambda: ln.state["done"]))
+        self.assertEqual(ln.state["status"], "finished")
+        self.assertEqual({c[0] for c in self.fake.state.closed}, {"s-p1_e1", "s-p1_e2"})
+
+    def test_chapter_buttons_and_list_jump_between_episodes(self):
+        ln = self.start()
+        ln.chapter(1)
+        self.assertTrue(wait(lambda: ln.state["chapter"] == 1 and 600 <= ln.state["pos"] < 700))
+        ln.seek_to(30)                                                            # a time in the first episode
+        self.assertTrue(wait(lambda: ln.state["chapter"] == 0 and 29 <= ln.state["pos"] < 40))
+        ln.seek(700)                                                              # +700 s of the whole podcast: in the second episode
+        self.assertTrue(wait(lambda: ln.state["chapter"] == 1 and 700 <= ln.state["pos"] < 760))
+        ln.stop()
+        ln.join()
+        self.assertEqual(self.fake.state.plays[-1]["episode"], "e2")
+
+    def test_the_next_episode_continues_where_it_was_left_but_a_heard_one_starts_again(self):
+        for saved, begins_at in ((300.0, 300.0), (895.0, 0.0)):                     # 895 of 900 s: heard to the end, so it begins again
+            self.fake.state.progress["p1/e2"] = {"currentTime": saved, "progress": saved / 900}
+            self.clock = Clock()
+            pl = NullPlayer(self.clock)
+            ln = Listener(self.srv, self.cache, "p1/e1", pl, clock=self.clock)
+            self.assertTrue(wait(lambda: ln.state["status"] == "playing"))
+            self.clock.t += 601
+            self.assertTrue(wait(lambda: ln.qi == 1 and pl._base == begins_at))
+            self.assertTrue(wait(lambda: ln.state["pos"] >= 600 + begins_at))
+            ln.stop()
+            ln.join()
+
+    def test_newest_first_order(self):
+        ln = self.start("p1/e2", newest_first=True)
+        self.assertEqual([c["title"] for c in ln.state["chapters"]], ["Second talk", "First talk"])
+        self.clock.t += 901
+        self.assertTrue(wait(lambda: ln.state["chapter"] == 1))
+        ln.stop()
+        ln.join()
+
+    def test_downloads_the_next_episode_in_the_background(self):
+        fc = FakeCmus(self)
+        from absclient.player import Cmus
+        ln = Listener(self.srv, self.cache, "p1/e1", Cmus(remote=fc.exe))
+        self.assertTrue(wait(lambda: ln.state["status"] == "playing"))
+        nxt = os.path.join(self.tmp, "Audiobooks", "Evening Talks", "Second talk", "01 - second.mp3")
+        self.assertTrue(wait(lambda: os.path.exists(nxt)))
+        ln.stop()
+        ln.join()
+
+
 class DownloadsTest(GuiCase):
     def test_queue_runs_one_after_another(self):
         d = Downloads(self.srv, self.cache)

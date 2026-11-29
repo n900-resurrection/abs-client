@@ -17,7 +17,25 @@ BOOKS = [("The Lighthouse Keeper", "Ada Example", 27300), ("Maps of Nowhere", "B
 COLORS = ["#3b6ea5", "#a5523b", "#4f8a4f", "#8a4f8a", "#b59b3a", "#3a9ba5", "#7a7a7a", "#a53b5e", "#5e3ba5", "#3ba56a"]
 
 
+def make_podcast():
+    """The podcast of the fake server gets 40 fictional episodes (a long list that opens at the one to go on with)."""
+    F.PODCASTS[0]["media"]["numEpisodes"] = 40
+    eps = F.EPISODES["p1"]
+    topics = ["Maps and roads", "The lamp at the harbour", "Bread, salt and weather", "A quiet engine", "Letters from the orchard", "Paper moons", "The clockmaker", "Starlight"]
+    for n in range(3, 41):
+        eid = "e%d" % n
+        ino = "pe%d" % n
+        F.DATA[ino] = b"talk-" * 2000
+        eps.append({"id": eid, "index": n, "title": "Talk %d: %s" % (n, topics[n % len(topics)]), "publishedAt": 1700000000000 + n * 86400000,
+                    "duration": 1200.0 + 60 * (n % 7), "description": "", "chapters": [],
+                    "audioFile": {"index": 1, "ino": ino, "duration": 1200.0 + 60 * (n % 7), "metadata": {"filename": "%d.mp3" % n, "size": 10000}}})
+    for e in eps[:2]:
+        e["publishedAt"] = 1700000000000 + e["index"] * 86400000
+        e["title"] = "Talk %d: %s" % (e["index"], topics[e["index"] % len(topics)])
+
+
 def make():
+    make_podcast()
     F.BOOKS[:] = []
     for n, (title, author, dur) in enumerate(BOOKS):
         i = "d%d" % n
@@ -38,6 +56,11 @@ if __name__ == "__main__":
     srv = F.Fake(*(sys.argv[3:5] or ()))
     srv.state.progress["d1"] = {"currentTime": 12000, "progress": 12000 / 43200.0}
     srv.state.progress["d3"] = {"currentTime": 3000, "progress": 3000 / 52800.0}
+    for e in F.EPISODES["p1"]:                           # the first 25 talks are heard, the 26th is half way
+        if e["index"] <= 25:
+            srv.state.progress["p1/" + e["id"]] = {"currentTime": e["duration"], "progress": 1.0}
+        elif e["index"] == 26:
+            srv.state.progress["p1/" + e["id"]] = {"currentTime": e["duration"] / 2, "progress": 0.5}
     os.makedirs(folder, exist_ok=True)
     with open(os.path.join(folder, "config.json"), "w") as f:
         json.dump({"server": srv.base, "token": F.TOKEN, "user": "demo"}, f)

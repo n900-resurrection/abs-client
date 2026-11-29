@@ -401,6 +401,60 @@ class CmusTest(unittest.TestCase):
         self.assertIn("cmus cannot play", str(e.exception))
 
 
+class PodcastTest(ServerCase):
+    def setUp(self):
+        super().setUp()
+        self.srv.token = TOKEN
+
+    def test_the_server_has_a_podcast_library(self):
+        libs = self.srv.libraries()
+        self.assertEqual([lb["mediaType"] for lb in libs], ["book", "book", "podcast"])
+        items, total = self.srv.items("lib3")
+        self.assertEqual((total, items[0]["id"], items[0]["mediaType"]), (1, "p1", "podcast"))
+        self.assertEqual([i["id"] for i in self.srv.search("lib3", "evening")], ["p1"])
+
+    def test_episodes_newest_first_as_items(self):
+        eps = self.srv.episodes("p1")
+        self.assertEqual([e["id"] for e in eps], ["p1/e2", "p1/e1"])
+        e = self.srv.item("p1/e1")
+        self.assertEqual(e["media"]["metadata"]["title"], "First talk")
+        self.assertEqual(e["media"]["metadata"]["authorName"], "Evening Talks")
+        self.assertEqual(e["media"]["metadata"]["description"], "About maps & roads")          # the HTML is gone
+        self.assertEqual([f["ino"] for f in e["media"]["audioFiles"]], ["pe1"])
+        self.assertEqual(e["media"]["duration"], 600.0)
+        with self.assertRaises(ApiError):
+            self.srv.item("p1/nonexistent")
+
+    def test_progress_of_an_episode_has_its_own_key(self):
+        self.fake.state.progress["p1/e2"] = {"currentTime": 300.0, "progress": 0.33}
+        self.assertEqual(self.srv.progress_map(), {"p1/e2": 0.33})
+        self.assertEqual(self.srv.progress("p1/e2")["currentTime"], 300.0)
+        self.assertEqual(self.srv.progress("p1/e1"), {})
+        cont = self.srv.in_progress()
+        self.assertEqual([i["id"] for i in cont], ["p1/e2"])                        # a podcast with a recent episode is that episode
+        self.assertEqual(cont[0]["media"]["metadata"]["title"], "Second talk")
+
+    def test_play_goes_to_the_episode(self):
+        sess = self.srv.play("p1/e1")
+        self.assertEqual(self.fake.state.plays[-1]["episode"], "e1")
+        self.assertEqual(sess["audioTracks"][0]["ino"], "pe1")
+
+    def test_download_to_the_card_with_the_podcast_as_folder(self):
+        from absclient.cache import BookCache
+        cache = BookCache(self.srv, os.path.join(self.tmp, "Audiobooks"))
+        item = self.srv.item("p1/e2")
+        for f in cache.files(item):
+            cache.fetch(item, f)
+        cache.save_meta(item)
+        folder = os.path.join(self.tmp, "Audiobooks", "Evening Talks", "Second talk")
+        self.assertTrue(os.path.exists(os.path.join(folder, "01 - second.mp3")))
+        self.assertTrue(cache.is_complete(item))
+        books = cache.books()
+        self.assertEqual([m["id"] for _d, m, _c in books], ["p1/e2"])
+        self.assertEqual(cache.remove("p1/e2"), 1)
+        self.assertFalse(os.path.exists(folder))
+
+
 class CacheTest(ServerCase):
     def setUp(self):
         super().setUp()
@@ -485,6 +539,25 @@ class CliBooksTest(CliTest):
         self.assertIn("already on the card", self.run_cli("download", "b1"))
         self.assertEqual(self.run_cli("rm", "1").strip(), "removed")
         self.assertIn("no downloaded books", self.run_cli("downloads"))
+
+    def test_podcast_info_lists_numbered_episodes_that_play_and_download(self):
+        fc = FakeCmus(self)
+        self.login()
+        out = self.run_cli("info", "p1")
+        self.assertIn("Evening Talks - 2 episodes", out)
+        self.assertIn("1  Second talk", out)                                 # newest first, and the numbers refer to the episodes now
+        out = self.run_cli("download", "2")
+        self.assertIn("First talk", out)
+        self.assertTrue(os.path.exists(os.path.join(os.environ["ABS_BOOKS"], "Evening Talks", "First talk", "01 - first.mp3")))
+        self.assertIn("First talk", self.run_cli("downloads"))
+        self.run_cli("info", "p1")
+        out = self.run_cli("play", "1", "--player", "cmus", "--player-exe", fc.exe, "--start", "120", "--seconds", "1")
+        self.assertEqual(self.fake.state.plays[-1]["episode"], "e2")
+        self.assertTrue(fc.read("file").endswith("01 - second.mp3"))
+        sid, body = self.fake.state.closed[0]
+        self.assertEqual(sid, "s-p1_e2")
+        self.assertGreaterEqual(self.fake.state.progress["p1/e2"]["currentTime"], 120)       # the position is kept for the episode
+        self.assertIn("Second talk", self.run_cli("continue"))
 
     def test_play_with_cmus_downloads_then_plays_and_prefetches(self):
         fc = FakeCmus(self)

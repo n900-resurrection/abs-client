@@ -46,6 +46,24 @@ def put_value(sc, value):
         sc.set_value(value)
 
 
+def scroll_to_row(view, index):
+    """Scroll a ListView so that the row is in view (a long list of episodes opens at the one you are on)."""
+    path = hl._fn("gtk", "gtk_tree_path_new_from_indices", ctypes.c_void_p, ctypes.c_int, ctypes.c_int)(index, -1)
+    try:
+        hl._fn("gtk", "gtk_tree_view_scroll_to_cell", None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_float)(
+            view.ptr, path, None, 1, 0.3, 0.0)
+    finally:
+        hl._fn("gtk", "gtk_tree_path_free", None, ctypes.c_void_p)(path)
+
+
+def first_to_hear(progress_of, items):
+    """The index of the episode to go on with: the first one that is not heard to its end (the list is in the order of listening)."""
+    for n, it in enumerate(items):
+        if (progress_of(it["id"]) or 0) < 0.95:
+            return n
+    return max(0, len(items) - 1)
+
+
 def meta_of(it):
     return (it.get("media") or {}).get("metadata") or {}
 
@@ -161,9 +179,9 @@ def main():
         show_status()
 
     def set_libraries(libs):
-        st["libs"] = [lb for lb in libs if lb.get("mediaType") == "book"]
+        st["libs"] = [lb for lb in libs if lb.get("mediaType") in ("book", "podcast")]
         if not st["libs"]:
-            hl.info(win, _("The server has no library of books for this user"))
+            hl.info(win, _("The server has no library of books or podcasts for this user"))
             return
         want = cfg.get("library")
         idx = next((i for i, lb in enumerate(st["libs"]) if lb["id"] == want), 0)
@@ -204,7 +222,9 @@ def main():
         md = meta_of(it)
         dur = (it.get("media") or {}).get("duration") or 0
         pr = st["progress"].get(it["id"])
-        info = " · ".join(x for x in (md.get("authorName") or "", short_duration(dur) if dur else "",
+        eps = (it.get("media") or {}).get("numEpisodes")
+        info = " · ".join(x for x in (md.get("authorName") or md.get("author") or "", short_duration(dur) if dur else "",
+                                      (_("%d episodes") % eps) if it.get("mediaType") == "podcast" and eps is not None else "",
                                       "%d %%" % round(pr * 100) if pr else "") if x)
         mark = MARK_PLAY if st["now_id"] == it["id"] else MARK_CARD if it["id"] in st["card"] else ""
         pic = it.get("_cover") or (st["covers"].path(it["id"]) if st["covers"] else None)
@@ -266,8 +286,27 @@ def main():
             want_covers(items)
             if not items and not st["items"]:
                 hl.Banner(win, _("Nothing found"))
-            demo = os.environ.pop("ABS_DEMO", "")                        # self-test / screenshots: "listen=1", "open=2"
-            if demo.startswith("listen=") and st["items"]:
+            demo = os.environ.get("ABS_DEMO", "")                        # self-test / screenshots: "listen=1", "open=2", "podcast" (the first podcast)
+            if demo not in ("podcast", "podplayer"):
+                os.environ.pop("ABS_DEMO", None)
+            if demo in ("podcast", "podplayer") and st["items"]:
+                if st["items"][0].get("mediaType") == "podcast":
+                    os.environ.pop("ABS_DEMO", None)
+                    if demo == "podcast":
+                        hl.timeout(300, lambda: podcast_window(st["items"][0]) or False)
+                    else:                                                  # listen to the episode to go on with and open the player
+                        def podplay():
+                            eps = st["srv"].episodes(st["items"][0]["id"], False)
+                            listen(eps[first_to_hear(st["srv"].progress_map().get, eps)])
+                            hl.timeout(2500, lambda: open_player() or False)
+                            return False
+                        hl.timeout(300, podplay)
+                else:
+                    pods = [lb for lb in st["libs"] if lb.get("mediaType") == "podcast"]
+                    if pods:
+                        st["lib"] = pods[0]["id"]
+                        fetch_list(new=True)
+            elif demo.startswith("listen=") and st["items"]:
                 listen(st["items"][int(demo[7:])])
             elif demo.startswith("player=") and st["items"]:                # listen to a book and open its player window (screenshots)
                 listen(st["items"][int(demo[7:])])
@@ -275,6 +314,65 @@ def main():
             elif demo.startswith("open=") and st["items"]:
                 hl.timeout(300, lambda: book_window(st["items"][int(demo[5:])]) or False)
         show_status()
+
+    def episode_row(ep):
+        md = meta_of(ep)
+        pr = st["progress"].get(ep["id"])
+        when = ""
+        if md.get("publishedAt"):
+            try:
+                when = time.strftime("%d.%m.%Y", time.localtime(md["publishedAt"] / 1000))
+            except (OverflowError, OSError, ValueError):
+                when = ""
+        dur = (ep.get("media") or {}).get("duration") or 0
+        info = " · ".join(x for x in (when, short_duration(dur) if dur else "", "%d %%" % round(pr * 100) if pr else "") if x)
+        mark = MARK_PLAY if st["now_id"] == ep["id"] else MARK_CARD if ep["id"] in st["card"] else ""
+        return mark + short(md.get("title") or "?", 60) + "\n" + info
+
+    def podcast_window(it):
+        """The episodes of a podcast, newest first, as a view of the window stack: a tap opens the episode (Listen, Download) like a book."""
+        md = meta_of(it)
+        holder = {"items": [], "alive": True}
+        w = hl.Window(short(md.get("title") or "?", 34), on_destroy=lambda _w: holder.update(alive=False), quit_on_close=False)
+        ls = hl.ListStore(1)
+        view = hl.ListView(ls)
+        pa = hl.PannableArea()
+        pa.add(view)
+        w.add(pa)
+        ls.append([_("Loading episodes...")])
+        newest = bool(cfg.get("episodes_newest_first"))
+        task = Task(lambda: (st["srv"].episodes(it["id"], newest), st["srv"].progress_map()))
+
+        def poll():
+            if not holder["alive"]:
+                return False
+            done, res, err = task.poll()
+            if not done:
+                return True
+            ls.clear()
+            if err:
+                ls.append([_("Could not load the episodes: %s") % err])
+                return False
+            eps, pm = res
+            st["progress"].update(pm)
+            holder["items"] = eps
+            for ep in eps:
+                ls.append([episode_row(ep)])
+            if not eps:
+                ls.append([_("This podcast has no episodes")])
+            else:
+                k = 0 if newest else first_to_hear(st["progress"].get, eps)        # oldest first: the list opens at the episode to go on with
+                view.select(k)
+                hl.timeout(300, lambda: scroll_to_row(view, k) or False)
+            return False
+        hl.timeout(200, poll)
+
+        def tapped_episode(_w):
+            k = view._current
+            if k is not None and k < len(holder["items"]):
+                book_window(holder["items"][k])
+        view.connect("row-activated", tapped_episode)
+        w.show()
 
     def book_window(it):
         """The details of a book, a view of its own on the window stack (Back returns): the text and two big buttons."""
@@ -287,7 +385,8 @@ def main():
         if md.get("subtitle"):
             lines.append(md["subtitle"])
         lines.append("")
-        for lab, key in ((_("Author: %s"), "authorName"), (_("Narrator: %s"), "narratorName"), (_("Series: %s"), "seriesName")):
+        for lab, key in ((_("Podcast: %s") if it.get("mediaType") == "episode" else _("Author: %s"), "authorName"), (_("Narrator: %s"), "narratorName"),
+                         (_("Series: %s"), "seriesName")):
             if md.get(key):
                 lines.append(lab % md[key])
         lines.append(_("Length: %s") % hms(dur))
@@ -336,7 +435,8 @@ def main():
         if i is None:
             return
         if i < len(st["items"]):
-            book_window(st["items"][i])
+            it = st["items"][i]
+            podcast_window(it) if it.get("mediaType") == "podcast" else book_window(it)
         elif st["mode"] == "library" and not st["task"]:
             fetch_list(new=False)
     lv.connect("row-activated", tapped)
@@ -367,7 +467,7 @@ def main():
             hl.info(win, _("cmus and screen are needed for listening (apt-get install cmus screen)"))
             return
         stop_listener()
-        st["listener"] = Listener(st["srv"], st["cache"], it["id"], player)
+        st["listener"] = Listener(st["srv"], st["cache"], it["id"], player, newest_first=bool(cfg.get("episodes_newest_first")))
         st["now_id"] = it["id"]
         st["range"] = None
         now.show()
@@ -375,7 +475,7 @@ def main():
         open_player()
 
     SLEEP_CHOICES = [(0, _("Off")), (10, _("10 minutes")), (15, _("15 minutes")), (30, _("30 minutes")), (45, _("45 minutes")), (60, _("1 hour")),
-                     (90, _("1 hour 30 minutes")), (-1, _("End of the chapter"))]
+                     (90, _("1 hour 30 minutes")), (-1, _("End of the chapter or episode"))]
 
     def pick_window(title, labels, current, on_pick):
         """A list as a view of its own on the window stack: a tap calls on_pick(index) and goes Back."""
@@ -404,12 +504,13 @@ def main():
         if not chs:
             hl.Banner(win, _("This book has no chapters"))
             return
+        podcast = ln.state.get("podcast")
         labels = ["%d. %s   %s" % (n, short(c["title"], 45), hms(c["start"])) for n, c in enumerate(chs, 1)]
 
         def go(k):
             if st["listener"]:
                 st["listener"].seek_to(chs[k]["start"])
-        pick_window(_("Chapters"), labels, ln.state["chapter"], go)
+        pick_window(_("Episodes") if podcast else _("Chapters"), labels, ln.state["chapter"], go)
 
     def choose_sleep():
         ln = st["listener"]
@@ -422,7 +523,7 @@ def main():
             minutes = SLEEP_CHOICES[k][0]
             if minutes == -1:
                 st["listener"].sleep_at_chapter_end()
-                hl.Banner(win, _("It will pause at the end of the chapter"))
+                hl.Banner(win, _("It will pause at the end of the episode") if st["listener"].state.get("podcast") else _("It will pause at the end of the chapter"))
             else:
                 st["listener"].sleep_after(minutes)
                 hl.Banner(win, _("The timer is off") if not minutes else _("It will pause in %d minutes") % minutes)
@@ -453,6 +554,7 @@ def main():
             row.add(lab)
             row.add(sc, expand=True)
             row.add(tm)
+            row._lab = lab
             return row, sc, tm
         brow, seek, btime = slider_row(_("Book"))
         crow, cseek, ctime = slider_row(_("Chapter"))
@@ -476,7 +578,7 @@ def main():
         box.add(r1)
         box.add(r2)
         w.add(box)
-        st["pw"] = {"win": w, "title": title, "info": info, "chap": chap, "seek": seek, "btime": btime, "cseek": cseek, "ctime": ctime, "crow": crow, "bt": bt,
+        st["pw"] = {"win": w, "title": title, "info": info, "chap": chap, "seek": seek, "btime": btime, "cseek": cseek, "ctime": ctime, "crow": crow, "brow": brow, "bt": bt,
                     "range": None, "crange": None, "cstart": 0.0}
 
         def seek_changed(sc):
@@ -521,7 +623,7 @@ def main():
         sl = s["sleep"]
         extra = ""
         if sl == "chapter":
-            extra = "   " + _("sleep: end of the chapter")
+            extra = "   " + (_("sleep: end of the episode") if s.get("podcast") else _("sleep: end of the chapter"))
         elif sl is not None:
             extra = "   " + _("sleep in %d min") % (int(sl) // 60 + 1)
         put(now_label, short(s["title"], 40) + "   " + text + extra)
@@ -530,7 +632,14 @@ def main():
             put(pw["title"], short(s["title"], 40))
             chs = s["chapters"]
             ci = s["chapter"]
-            put(pw["chap"], (_("Chapter %d of %d: %s") % (ci + 1, len(chs), short(chs[ci]["title"], 60))) if chs else "")
+            if s.get("podcast") and not pw.get("pod"):                      # a podcast: the episodes are the chapters, the words say so
+                pw["pod"] = True
+                for key, text in (("prev", _("« Episode")), ("next", _("Episode »")), ("chapters", _("Episodes"))):
+                    pw["bt"][key].set_title(text)
+                pw["brow"]._lab.set_text(_("Podcast"))
+                pw["crow"]._lab.set_text(_("Episode"))
+            word = _("Episode %d of %d: %s") if s.get("podcast") else _("Chapter %d of %d: %s")
+            put(pw["chap"], (word % (ci + 1, len(chs), short(chs[ci]["title"], 60))) if chs else "")
             put(pw["info"], text if getting else extra.strip())
             lab = _("Play") if s["paused"] else _("Pause")
             if getattr(pw["bt"]["play"], "_shown", None) != lab:
@@ -703,6 +812,11 @@ def main():
     menu.add(_("Continue listening"), lambda b: show_continue())
     menu.add(_("Books on the card"), lambda b: show_card())
     menu.add(_("All books"), lambda b: st["srv"] and fetch_list(new=True))
+    def toggle_episode_order():
+        cfg["episodes_newest_first"] = not cfg.get("episodes_newest_first")
+        config.save(cfg)
+        hl.Banner(win, _("Episodes: newest first (and played in that order)") if cfg["episodes_newest_first"] else _("Episodes: oldest first (and played in that order)"))
+    menu.add(_("Episode order"), lambda b: toggle_episode_order())
     menu.add(_("Stop downloads"), lambda b: stop_downloads())
     menu.add(_("Sign in"), lambda b: login_dialog())
     menu.add(_("About"), lambda b: hl.info(win, ABOUT % (__version__, st["cache"].root if st["cache"] else "MyDocs/Audiobooks")))

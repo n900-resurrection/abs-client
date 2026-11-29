@@ -157,6 +157,14 @@ def cmd_info(a):
     srv, _ = connect()
     it = srv.item(resolve(a.item))
     md = it.get("media", {}).get("metadata", {})
+    if it.get("mediaType") == "podcast":            # the episodes, newest first, numbered: abs-cli play N / download N / info N work on them next
+        eps = srv.episodes(it["id"])
+        remember(eps)
+        pm = srv.progress_map()
+        print("%s - %d episodes" % (title_of(it), len(eps)))
+        for n, ep in enumerate(eps, 1):
+            print(line(n, ep, pm.get(ep["id"])))
+        return
     print(title_of(it))
     for k in ("authorName", "narratorName", "seriesName", "publishedYear", "genres"):
         if md.get(k):

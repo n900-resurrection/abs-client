@@ -89,11 +89,13 @@ class Playback:
         self._last_sync = self.clock()
         self.server.sync(self.session["id"], self.position(), listened, self.duration)
 
-    def close(self):
+    def close(self, stop_player=True):
+        """Report the position and end the session. stop_player=False keeps the player running (the next episode of a podcast goes on in it)."""
         self._count()
         pos = self.duration if self.finished else self.position()
         listened, self._listened = self._listened, 0.0
-        self.player.stop()
+        if stop_player:
+            self.player.stop()
         if not self.started:               # nothing was played: the saved position must stay as it is
             self.server.close(self.session["id"])
             return
