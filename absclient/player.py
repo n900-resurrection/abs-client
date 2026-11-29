@@ -108,8 +108,12 @@ class Cmus:
     book are brought to the card first (see cache.py). Needs `screen` because cmus insists on a terminal."""
 
     local_only = True
+    BUSY = 124                                          # the return code of a cmus-remote that did not answer in time
 
-    def __init__(self, remote=None, launch=None, env=None):
+    def __init__(self, remote=None, launch=None, env=None, timeout=15, query_timeout=8):
+        self.timeout, self.query_timeout = timeout, query_timeout
+        self._busy = 0                                  # how many answers in a row did not come (a loaded phone is slow, cmus is not gone)
+        self._pos_at = 0.0
         self.remote = remote or shutil.which("cmus-remote") or "cmus-remote"
         import shlex
         self.launch = launch or (shlex.split(os.environ["ABS_CMUS_LAUNCH"]) if os.environ.get("ABS_CMUS_LAUNCH") else ["screen", "-dmS", "abs-cmus", "cmus"])
@@ -124,14 +128,17 @@ class Cmus:
         self._st = {}
         self._t_start = 0.0
 
-    def _run(self, *args, timeout=5):
+    def _run(self, *args, timeout=None):
+        """cmus-remote; a slow answer is not an error (the phone is often short of memory): the result has the return code BUSY."""
         try:
-            return subprocess.run([self.remote] + list(args), capture_output=True, text=True, timeout=timeout, env=self.env)
+            return subprocess.run([self.remote] + list(args), capture_output=True, text=True, timeout=timeout or self.timeout, env=self.env)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess([self.remote] + list(args), self.BUSY, "", "no answer")
         except (OSError, subprocess.SubprocessError) as e:
             raise PlayerError("cannot run %s (%s)" % (self.remote, getattr(e, "strerror", None) or e)) from None
 
     def _running(self):
-        return self._run("-Q").returncode == 0
+        return self._run("-Q", timeout=self.query_timeout).returncode in (0, self.BUSY)
 
     def _ensure(self):
         if self._running():
@@ -152,6 +159,10 @@ class Cmus:
     def start(self, path, start=0.0):
         self._ensure()
         r = self._run("-f", path)
+        if r.returncode == self.BUSY:                   # it may not have heard: the same command twice does no harm
+            r = self._run("-f", path)
+            if r.returncode == self.BUSY:
+                raise PlayerError("cmus does not answer")
         if r.returncode != 0:
             raise PlayerError("cmus cannot play %s: %s" % (os.path.basename(path), (r.stdout + r.stderr).strip()[:100]))
         self._t_start = time.monotonic()
@@ -161,19 +172,32 @@ class Cmus:
             self._run("-k", "%d" % start)               # cmus takes whole seconds
 
     def _status(self, fresh_after=0.4):
-        if time.monotonic() - self._asked > fresh_after:
-            r = self._run("-Q")
-            self._st = {}
-            for ln in r.stdout.splitlines():
-                k, _, v = ln.partition(" ")
-                if k in ("status", "position", "duration"):
-                    self._st[k] = v
+        now = time.monotonic()
+        if now - self._asked > fresh_after:
+            r = self._run("-Q", timeout=self.query_timeout)
+            if r.returncode == self.BUSY:               # no answer: keep what we knew and let the position run on (it plays on)
+                self._busy += 1
+                if self._st.get("status") == "playing":
+                    try:
+                        self._st["position"] = "%.1f" % (float(self._st.get("position", 0)) + now - (self._pos_at or now))
+                    except ValueError:
+                        pass
+            else:
+                self._busy = 0
+                self._st = {}
+                for ln in r.stdout.splitlines():
+                    k, _, v = ln.partition(" ")
+                    if k in ("status", "position", "duration"):
+                        self._st[k] = v
+                self.paused = self._st.get("status") == "paused"
+            self._pos_at = now
             self._asked = time.monotonic()
-            self.paused = self._st.get("status") == "paused"
         return self._st
 
     def alive(self):
         st = self._status()
+        if self._busy:                                  # silent for a while is not gone: the book goes on; after 8 silent answers in a row it is given up
+            return self._busy < 8
         if st.get("status") in ("playing", "paused"):
             return True
         return time.monotonic() - self._t_start < 3.0            # cmus takes a moment to start the file

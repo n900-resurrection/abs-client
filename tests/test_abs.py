@@ -288,6 +288,7 @@ class MplayerTest(unittest.TestCase):
 FAKE_CMUS = """#!/bin/sh
 # like cmus-remote: the state is in $FAKE_CMUS (a folder); every -Q while playing moves the position on by one second
 d="$FAKE_CMUS"
+[ -f "$d/slow" ] && sleep 3
 [ -f "$d/running" ] || { echo "cmus is not running" >&2; exit 1; }
 case "$1" in
   -Q) st=$(cat "$d/status" 2>/dev/null || echo stopped); pos=$(cat "$d/pos" 2>/dev/null || echo 0)
@@ -348,6 +349,33 @@ class CmusTest(unittest.TestCase):
         self.assertEqual(self.fc.read("pos"), "900")
         p.stop()
         self.assertFalse(self.fc.running())              # it was started here, so it is closed here
+
+    def test_a_slow_cmus_is_not_a_failure(self):
+        p = Cmus(remote=self.fc.exe, timeout=1, query_timeout=1)
+        p.start(self.f, 100)
+        self.assertTrue(p.alive())
+        open(os.path.join(self.fc.state, "slow"), "w").close()      # the phone is loaded: cmus-remote answers after the timeout
+        p._asked = 0
+        p._pos_at -= 4
+        pos = p.position()                                          # no exception, no zero: the position runs on from what was known
+        self.assertGreaterEqual(pos, 100 + 3)
+        self.assertTrue(p.alive())
+        p.toggle()                                                  # a command that does not get an answer is not an error either
+        os.remove(os.path.join(self.fc.state, "slow"))
+        p._asked = 0
+        p.position()
+        self.assertEqual(p._busy, 0)
+        p.stop()
+
+    def test_cmus_that_never_answers_is_gone_in_the_end(self):
+        p = Cmus(remote=self.fc.exe, timeout=1, query_timeout=1)
+        p.start(self.f)
+        p.position()                                                # an answer is known: "playing"
+        open(os.path.join(self.fc.state, "slow"), "w").close()
+        for _ in range(9):
+            p._asked = 0
+            p.position()
+        self.assertFalse(p.alive())
 
     def test_leaves_a_cmus_that_was_already_running(self):
         open(os.path.join(self.fc.state, "running"), "w").close()
