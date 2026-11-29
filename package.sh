@@ -6,7 +6,7 @@ PROJ=/project
 . "$PROJ/scripts/debpack.sh"
 
 PKG=abs-client
-VERSION="${VERSION:-0.5.1}"
+VERSION="${VERSION:-0.6.1}"
 STAGE="$PROJ/build/deb/stage-$PKG"
 HERE="$PROJ/apps/abs-client"
 

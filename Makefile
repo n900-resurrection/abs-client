@@ -1,6 +1,6 @@
 # abs-client: an Audiobookshelf client in Python (standard library only). Targets and conventions: ../../mk/app.mk
 override APP := abs-client
-VERSION ?= 0.5.1
+VERSION ?= 0.6.1
 REV     ?= 1maemo1
 DEPS    := hildonlite
 RUN_CMD := /usr/bin/abs-hildon

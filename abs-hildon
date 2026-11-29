@@ -31,6 +31,21 @@ def short(text, n=70):
     return text if len(text) <= n else text[:n - 1] + "…"
 
 
+def put(w, text):
+    """set_text / set_title only when the text really changed: every change is a redraw, and the phone's GPU (SGX) hangs under many of them."""
+    if getattr(w, "_shown", None) != text:
+        w._shown = text
+        w.set_text(text)
+
+
+def put_value(sc, value):
+    """Move a slider only when its whole second changed."""
+    v = int(value)
+    if getattr(sc, "_shown", None) != v:
+        sc._shown = v
+        sc.set_value(value)
+
+
 def meta_of(it):
     return (it.get("media") or {}).get("metadata") or {}
 
@@ -225,7 +240,7 @@ def main():
             line = _("Downloading %s (%s): %d %%") % (short(dl.current[1], 30), dl.text, int(dl.frac * 100))
             if dl.waiting():
                 line += " · " + _("%d waiting") % dl.waiting()
-        status.set_text(line)
+        put(status, line)
         if dl and dl.busy():
             cancel.show()
         else:
@@ -254,6 +269,9 @@ def main():
             demo = os.environ.pop("ABS_DEMO", "")                        # self-test / screenshots: "listen=1", "open=2"
             if demo.startswith("listen=") and st["items"]:
                 listen(st["items"][int(demo[7:])])
+            elif demo.startswith("player=") and st["items"]:                # listen to a book and open its player window (screenshots)
+                listen(st["items"][int(demo[7:])])
+                hl.timeout(2500, lambda: open_player() or False)
             elif demo.startswith("open=") and st["items"]:
                 hl.timeout(300, lambda: book_window(st["items"][int(demo[5:])]) or False)
         show_status()
@@ -416,35 +434,60 @@ def main():
             return
         w = hl.Window(_("Now playing"), quit_on_close=False)
         box = hl.VBox(spacing=6)
-        title = hl.Label("", xalign=0.0, wrap=True)
-        chap = hl.Label("", xalign=0.0, wrap=True)
-        posl = hl.Label("", xalign=0.0)
-        seek = hl.Scale(0, 100, 1, 0, None, 0)
-        hl._fn("gtk", "gtk_scale_set_draw_value", None, ctypes.c_void_p, ctypes.c_int)(seek.ptr, 0)
+        top = hl.HBox(spacing=4)
+        title = hl.Label("", xalign=0.0)
+        info = hl.Label("", xalign=1.0)                 # the sleep timer, or what is going on (getting the chapter)
+        top.add(title, expand=True)
+        top.add(info)
+        chap = hl.Label("", xalign=0.0)
+
+        def slider_row(name):
+            """A label, a slider and the times: the whole book, and the current chapter only (an hour spread over the full width is easy to hit)."""
+            row = hl.HBox(spacing=4)
+            lab = hl.Label(name, xalign=0.0)
+            lab.set_size_request(110, -1)
+            sc = hl.Scale(0, 100, 1, 0, None, 0)
+            hl._fn("gtk", "gtk_scale_set_draw_value", None, ctypes.c_void_p, ctypes.c_int)(sc.ptr, 0)
+            tm = hl.Label("", xalign=1.0)
+            tm.set_size_request(270, -1)
+            row.add(lab)
+            row.add(sc, expand=True)
+            row.add(tm)
+            return row, sc, tm
+        brow, seek, btime = slider_row(_("Book"))
+        crow, cseek, ctime = slider_row(_("Chapter"))
         r1 = hl.HBox(spacing=4, homogeneous=True)
         r2 = hl.HBox(spacing=4, homogeneous=True)
         bt = {}
-        for key, lab, row, fn in (("prev", _("« Chapter"), r1, lambda: st["listener"].chapter(-1)), ("back", _("-30 s"), r1, lambda: st["listener"].seek(-30)),
-                                  ("play", _("Pause"), r1, lambda: st["listener"].toggle()), ("fwd", _("+30 s"), r1, lambda: st["listener"].seek(30)),
-                                  ("next", _("Chapter »"), r1, lambda: st["listener"].chapter(1)),
-                                  ("chapters", _("Chapters"), r2, choose_chapter), ("sleep", _("Sleep timer"), r2, choose_sleep),
-                                  ("stop", _("Stop"), r2, lambda: stop_listener(wait=False))):
-            b = hl.Button(lab, size=BTN)
+        for key, lab, row, size, fn in (("prev", _("« Chapter"), r1, BTN, lambda: st["listener"].chapter(-1)), ("back", _("-30 s"), r1, BTN, lambda: st["listener"].seek(-30)),
+                                        ("play", _("Pause"), r1, BTN, lambda: st["listener"].toggle()), ("fwd", _("+30 s"), r1, BTN, lambda: st["listener"].seek(30)),
+                                        ("next", _("Chapter »"), r1, BTN, lambda: st["listener"].chapter(1)),
+                                        ("chapters", _("Chapters"), r2, hl.THUMB, choose_chapter), ("sleep", _("Sleep timer"), r2, hl.THUMB, choose_sleep),
+                                        ("stop", _("Stop"), r2, hl.THUMB, lambda: stop_listener(wait=False))):
+            b = hl.Button(lab, size=size)                # the seldom used ones are thinner (hl.THUMB is the finger height of Hildon, BTN the thumb height)
             b.connect("clicked", lambda _b, fn=fn: st["listener"] and fn())
             row.add(b, expand=True)
             bt[key] = b
-        for wd in (title, chap, posl):
-            box.add(wd)
-        box.add(seek)
+        box.add(top)
+        box.add(chap)
+        box.add(brow)
+        box.add(crow)
+        box.add(hl.Label(""), expand=True)              # the spring: the buttons sit at the bottom of the screen
         box.add(r1)
         box.add(r2)
         w.add(box)
-        st["pw"] = {"win": w, "title": title, "chap": chap, "pos": posl, "seek": seek, "bt": bt}
+        st["pw"] = {"win": w, "title": title, "info": info, "chap": chap, "seek": seek, "btime": btime, "cseek": cseek, "ctime": ctime, "crow": crow, "bt": bt,
+                    "range": None, "crange": None, "cstart": 0.0}
 
         def seek_changed(sc):
             if not st["setting"]:
                 st["seek_to"] = sc.get_value()
+
+        def cseek_changed(sc):
+            if not st["setting"] and st["pw"]:
+                st["seek_to"] = st["pw"]["cstart"] + sc.get_value()
         seek.connect("value-changed", seek_changed)
+        cseek.connect("value-changed", cseek_changed)
         w.connect("destroy", lambda _w: st.update(pw=None))
         w.show()
 
@@ -481,21 +524,43 @@ def main():
             extra = "   " + _("sleep: end of the chapter")
         elif sl is not None:
             extra = "   " + _("sleep in %d min") % (int(sl) // 60 + 1)
-        now_label.set_text(short(s["title"], 40) + "   " + text + extra)
+        put(now_label, short(s["title"], 40) + "   " + text + extra)
         pw = st["pw"]
         if pw:
-            pw["title"].set_text(s["title"])
+            put(pw["title"], short(s["title"], 40))
             chs = s["chapters"]
-            pw["chap"].set_text((_("Chapter %d of %d: %s") % (s["chapter"] + 1, len(chs), short(chs[s["chapter"]]["title"], 60))) if chs else "")
-            pw["pos"].set_text(text + extra)
-            pw["bt"]["play"].set_title(_("Play") if s["paused"] else _("Pause"))
+            ci = s["chapter"]
+            put(pw["chap"], (_("Chapter %d of %d: %s") % (ci + 1, len(chs), short(chs[ci]["title"], 60))) if chs else "")
+            put(pw["info"], text if getting else extra.strip())
+            lab = _("Play") if s["paused"] else _("Pause")
+            if getattr(pw["bt"]["play"], "_shown", None) != lab:
+                pw["bt"]["play"]._shown = lab
+                pw["bt"]["play"].set_title(lab)
+            set_range = hl._fn("gtk", "gtk_range_set_range", None, ctypes.c_void_p, ctypes.c_double, ctypes.c_double)
             if s["duration"]:
                 st["setting"] = True
-                if st.get("range") != s["duration"]:
-                    hl._fn("gtk", "gtk_range_set_range", None, ctypes.c_void_p, ctypes.c_double, ctypes.c_double)(pw["seek"].ptr, 0.0, float(s["duration"]))
-                    st["range"] = s["duration"]
-                pw["seek"].set_value(s["pos"])
+                if pw["range"] != s["duration"]:
+                    set_range(pw["seek"].ptr, 0.0, float(s["duration"]))
+                    pw["range"] = s["duration"]
+                    pw["seek"]._shown = None
+                put_value(pw["seek"], s["pos"])
                 st["setting"] = False
+                put(pw["btime"], "%s / %s" % (hms(s["pos"]), hms(s["duration"])))
+            if chs:                                                   # the slider of the chapter: its own range from the start to the end of the chapter
+                c = chs[ci]
+                length = max(1.0, float(c["end"]) - float(c["start"]))
+                st["setting"] = True
+                if pw["crange"] != (ci, length):
+                    set_range(pw["cseek"].ptr, 0.0, length)
+                    pw["crange"], pw["cstart"] = (ci, length), float(c["start"])
+                    pw["cseek"]._shown = None
+                inside = min(max(s["pos"] - float(c["start"]), 0.0), length)
+                put_value(pw["cseek"], inside)
+                st["setting"] = False
+                put(pw["ctime"], "%s / %s" % (hms(inside), hms(length)))
+                pw["crow"].show()
+            else:
+                pw["crow"].hide()
             if st["seek_to"] is not None:
                 ln.seek_to(st["seek_to"])
                 st["seek_to"] = None
